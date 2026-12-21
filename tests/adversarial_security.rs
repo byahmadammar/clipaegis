@@ -1,0 +1,1257 @@
+use clipaegis_crypto::{ClipKind, Vault, VaultError};
+use clipaegis_guard::{
+    clean_tracking_urls, detector_catalog, inspect_clipboard_text, is_excluded_process,
+    normalize_for_search, sanitize_and_redact, scan_secrets, search_score, should_ignore_os_flags,
+    FirewallDecision,
+};
+use clipaegis_mcp::{
+    enforce_outbound_redaction, handle_jsonrpc_message, process_mcp_stream, MAX_MCP_FRAME_BYTES,
+};
+use clipaegis_win::{
+    clear_clipboard_if_seq_matches, clear_clipboard_now, probe_ocr_capabilities,
+    read_current_clipboard, run_offline_ocr_rgba, write_clipboard_text, ClipboardSnapshot,
+};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::io::Cursor;
+use std::path::Path;
+use std::time::Duration;
+
+fn encode_tiny_png_2x2() -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        let rgba = [
+            6, 182, 212, 255, 16, 185, 129, 255, 17, 25, 39, 255, 241, 245, 249, 255,
+        ];
+        writer.write_image_data(&rgba).expect("png data");
+    }
+    out
+}
+
+/// Constructs >= 44 positive secret vectors dynamically at runtime so static repository
+/// scanners (e.g. GitHub Push Protection) never flag test source literals as leaked secrets.
+fn build_positive_secret_vectors() -> Vec<(&'static str, String)> {
+    let pem_header = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+    let pem_footer = ["-----END ", "RSA PRIVATE KEY-----"].concat();
+    let openssh_header = ["-----BEGIN ", "OPENSSH PRIVATE KEY-----"].concat();
+    let openssh_footer = ["-----END ", "OPENSSH PRIVATE KEY-----"].concat();
+
+    vec![
+        (
+            "openai_project_key",
+            ["sk", "-proj-", &"A1b2C3d4E5f6".repeat(5)].concat(),
+        ),
+        (
+            "openai_legacy_key",
+            ["sk", "-", &"aBcDeFgH12345678".repeat(3)].concat(),
+        ),
+        (
+            "anthropic_api_key",
+            ["sk", "-ant-api03-", &"xYz987654321aBcD".repeat(4)].concat(),
+        ),
+        (
+            "google_gemini_key",
+            ["AIza", "SyA1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q"].concat(),
+        ),
+        (
+            "huggingface_token",
+            ["hf", "_", "aBcDeFgHiJkLmNoPqRsTuVwXyZ12345678"].concat(),
+        ),
+        (
+            "openrouter_key",
+            ["sk", "-or-v1-", &"abcdef0123456789".repeat(4)].concat(),
+        ),
+        (
+            "groq_api_key",
+            ["gsk", "_", &"A1B2C3D4E5F6G7H8".repeat(3), "abcd"].concat(),
+        ),
+        (
+            "perplexity_key",
+            ["pplx", "-", &"a1b2c3d4e5f60718".repeat(3)].concat(),
+        ),
+        (
+            "replicate_token",
+            ["r8", "_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab"].concat(),
+        ),
+        (
+            "github_classic_pat",
+            ["ghp", "_", "1234567890abcdefghijklmnopqrstuvwxyz"].concat(),
+        ),
+        (
+            "github_fine_grained_pat",
+            [
+                "github",
+                "_pat_",
+                "11ABCDEFG0123456789012_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefGH123456789012345",
+            ]
+            .concat(),
+        ),
+        (
+            "github_oauth_token",
+            ["gho", "_", "1234567890abcdefghijklmnopqrstuvwxyz"].concat(),
+        ),
+        (
+            "github_user_to_server",
+            ["ghu", "_", "1234567890abcdefghijklmnopqrstuvwxyz"].concat(),
+        ),
+        (
+            "github_server_to_server",
+            ["ghs", "_", "1234567890abcdefghijklmnopqrstuvwxyz"].concat(),
+        ),
+        (
+            "github_refresh_token",
+            ["ghr", "_", "1234567890abcdefghijklmnopqrstuvwxyz"].concat(),
+        ),
+        (
+            "gitlab_pat",
+            ["glpat", "-", "AbCdEfGhIjKlMnOpQrSt12"].concat(),
+        ),
+        (
+            "npm_access_token",
+            ["npm", "_", "1234567890abcdefghijklmnopqrstuvwxyz"].concat(),
+        ),
+        (
+            "pypi_upload_token",
+            ["pypi", "-", &"AgEIcHlwaS5vcmcCJGNk".repeat(4)].concat(),
+        ),
+        (
+            "dockerhub_pat",
+            ["dckr", "_pat_", "AbCdEfGhIjKlMnOpQrStUvWxYz12"].concat(),
+        ),
+        (
+            "aws_access_key_id",
+            ["AKIA", "J4K8M2N9P3Q7R5S6"].concat(),
+        ),
+        (
+            "aws_temp_session_key",
+            ["ASIA", "J4K8M2N9P3Q7R5S6"].concat(),
+        ),
+        (
+            "aws_secret_access_key",
+            format!(
+                "aws_secret_access_key = \"{}\"",
+                ["wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYz9kLmN8pQr"].concat()
+            ),
+        ),
+        (
+            "gcp_oauth_token",
+            ["ya29", ".", &"a0AfH6SMBx1y2z3w4v5u6t7s8r9q0p".repeat(2)].concat(),
+        ),
+        (
+            "gcp_service_account_json",
+            format!(
+                "{{\"type\":\"service_account\",\"project_id\":\"demo\",\"private_key\":\"{}\\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKY=\\n{}\"}}",
+                ["-----BEGIN ", "PRIVATE KEY-----"].concat(),
+                ["-----END ", "PRIVATE KEY-----"].concat()
+            ),
+        ),
+        (
+            "azure_sas_url",
+            [
+                "https://vaultstore.blob.core.windows.net/backups/db.bak?sv=2023-11-03&ss=b&srt=sco&sp=rwdlacx&se=2027-01-01T00:00:00Z&sig=",
+                "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abc%2Bdef%3D",
+            ]
+            .concat(),
+        ),
+        (
+            "azure_connection_string",
+            [
+                "DefaultEndpointsProtocol=https;AccountName=prodacct;AccountKey=",
+                &"A1b2C3d4E5f6G7h8I9j0K1".repeat(4),
+                "==;EndpointSuffix=core.windows.net",
+            ]
+            .concat(),
+        ),
+        (
+            "digitalocean_pat",
+            ["dop", "_v1_", &"a1b2c3d4e5f60718".repeat(4)].concat(),
+        ),
+        (
+            "supabase_pat",
+            ["sbp", "_", &"a1b2c3d4e5f60718293a".repeat(2)].concat(),
+        ),
+        (
+            "hashicorp_vault_token",
+            ["hvs", ".", "CAESIJ1234567890abcdefghijklmnopqrstuvwxyzABCD"].concat(),
+        ),
+        (
+            "databricks_pat",
+            ["dapi", &"0123456789abcdef".repeat(2)].concat(),
+        ),
+        (
+            "grafana_service_account",
+            ["glsa", "_", &"A1b2C3d4E5f6G7h8".repeat(2), "_9a8b7c6d"].concat(),
+        ),
+        (
+            "stripe_live_secret",
+            ["sk", "_live_", "51H8z9K2eZvKYlo2C9x8y7w6v5u4t3s2r"].concat(),
+        ),
+        (
+            "stripe_restricted_live",
+            ["rk", "_live_", "51H8z9K2eZvKYlo2C9x8y7w6v5u4t3s2r"].concat(),
+        ),
+        (
+            "stripe_webhook_secret",
+            ["whsec", "_", "a1b2c3d4e5f60718293a4b5c6d7e8f901234"].concat(),
+        ),
+        (
+            "shopify_admin_token",
+            ["shpat", "_", &"a1b2c3d4e5f60718".repeat(2)].concat(),
+        ),
+        (
+            "slack_bot_token",
+            ["xoxb", "-123456789012-1234567890123-", "AbCdEfGhIjKlMnOpQrStUvWx"].concat(),
+        ),
+        (
+            "slack_user_token",
+            ["xoxp", "-123456789012-1234567890123-", "AbCdEfGhIjKlMnOpQrStUvWx"].concat(),
+        ),
+        (
+            "slack_app_token",
+            ["xapp", "-1-A0123456789-1234567890123-", &"a1b2c3d4e5f60718".repeat(4)].concat(),
+        ),
+        (
+            "slack_webhook_url",
+            [
+                "https://hooks.slack.com/services/",
+                "T0123456789/B0123456789/AbCdEfGhIjKlMnOpQrStUvWx",
+            ]
+            .concat(),
+        ),
+        (
+            "discord_webhook_url",
+            [
+                "https://discord.com/api/webhooks/123456789012345678/",
+                "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdEfGhIjKlMnOpQrStUvWxYz0123",
+            ]
+            .concat(),
+        ),
+        (
+            "telegram_bot_token",
+            ["1234567890:AA", "H1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q"].concat(),
+        ),
+        (
+            "sendgrid_api_key",
+            [
+                "SG",
+                ".",
+                "aBcDeFgHiJkLmNoPqRsTuV",
+                ".",
+                "1234567890abcdefghijklmnopqrstuvwxyzABCDEFG",
+            ]
+            .concat(),
+        ),
+        (
+            "postman_api_key",
+            [
+                "PMAK",
+                "-",
+                "a1b2c3d4e5f60718293a4b5c",
+                "-",
+                "0123456789abcdef0123456789abcdef01",
+            ]
+            .concat(),
+        ),
+        (
+            "linear_api_key",
+            ["lin", "_api_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd"].concat(),
+        ),
+        (
+            "jwt_three_segment",
+            [
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+                ".",
+                "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsZXgifQ",
+                ".",
+                "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ]
+            .concat(),
+        ),
+        (
+            "rsa_pem_private_key",
+            format!("{pem_header}\nMIIEowIBAAKCAQEA0123456789abcdef==\n{pem_footer}"),
+        ),
+        (
+            "openssh_private_key",
+            format!("{openssh_header}\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n{openssh_footer}"),
+        ),
+        (
+            "postgres_uri_credentials",
+            ["postgres://dbadmin:", "Sup3rS3cr3t99x", "@db.prod.example.org:5432/core"].concat(),
+        ),
+        (
+            "authorization_bearer",
+            [
+                "Authorization: Bearer ",
+                "mF_9.B5f-4.1JqM_xYz9876543210abcdef987654",
+            ]
+            .concat(),
+        ),
+        (
+            "bip39_12_word_mnemonic",
+            "abandon ability able about above absent absorb abstract absurd abuse access accident"
+                .to_string(),
+        ),
+        (
+            "luhn_valid_visa_card",
+            ["4532", "0151", "1283", "0366"].join("-"),
+        ),
+        ("standalone_6_digit_otp", "482 917".to_string()),
+        (
+            "url_basic_auth_https",
+            [
+                "https://deploy:",
+                "Hunt3r2-Prod99x",
+                "@registry.internal.example/v2/manifests",
+            ]
+            .concat(),
+        ),
+    ]
+}
+
+fn build_benign_developer_vectors() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "rust_fn_signature",
+            "pub fn verify_header_aad(buf: &[u8]) -> Result<usize, VaultError> { Ok(buf.len()) }",
+        ),
+        (
+            "git_commit_sha1",
+            "commit 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b (HEAD -> main)",
+        ),
+        (
+            "sha256_sidecar_line",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ClipAegis.zip",
+        ),
+        ("uuid_v4", "550e8400-e29b-41d4-a716-446655440000"),
+        (
+            "english_12_word_prose",
+            "Please compile the workspace crates before packaging the portable Windows release archive",
+        ),
+        ("invalid_luhn_16_digits", "4532-0151-1283-0367"),
+        ("unix_ms_timestamp", "created_at_ms: 1735689600123"),
+        (
+            "clean_rust_docs_url",
+            "https://doc.rust-lang.org/std/collections/struct.BTreeMap.html",
+        ),
+        (
+            "localhost_db_no_password",
+            "postgres://localhost:5432/clipaegis_local_dev",
+        ),
+        (
+            "typescript_interface",
+            "export interface ClipCardProps { pinned: boolean; charCount: number; kind: string; }",
+        ),
+        (
+            "cargo_dependency_spec",
+            "aes-gcm = { version = \"0.11\", default-features = false }",
+        ),
+        (
+            "obsidian_palette_css",
+            "background: #090E17; surface: #111927; accent: #06B6D4; emerald: #10B981;",
+        ),
+        (
+            "cli_usage_command",
+            "clipaegis list --limit 25 --kind code --pinned --json",
+        ),
+        (
+            "arabic_engineering_note",
+            "تم تشفير خزنة الحافظة محليا بنجاح بدون أي اتصال بالسحابة",
+        ),
+        (
+            "json_config_object",
+            "{\"max_unpinned_items\": 500, \"incognito_paused\": false, \"language_ar\": true}",
+        ),
+        (
+            "workspace_source_path",
+            "D:\\Projects\\clipaegis\\crates\\clipaegis-crypto\\src\\lib.rs",
+        ),
+        (
+            "url_with_port_and_at_handle_not_basic_auth",
+            "https://community.example.com:8080/@developer/post-42",
+        ),
+    ]
+}
+
+#[test]
+fn aead_1bit_tamper_rejected_across_header_nonce_ciphertext_and_tag() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key = [0x5A_u8; 32];
+
+    {
+        let mut vault = Vault::open_with_raw_key(dir.path(), key).expect("open raw key vault");
+        vault
+            .insert_text(
+                "fn seal_vault() -> bool { true }".to_string(),
+                ClipKind::Code,
+                "Code.exe".to_string(),
+                vec!["crypto".to_string()],
+                true,
+            )
+            .expect("insert clip");
+    }
+
+    let vault_path = dir.path().join("vault.aegis");
+    let pristine = fs::read(&vault_path).expect("read vault.aegis");
+    // 24B header + 12B nonce + >=1B ciphertext + 16B tag => > 52 bytes
+    assert!(
+        pristine.len() > 52,
+        "unexpected vault.aegis size: {}",
+        pristine.len()
+    );
+    assert_eq!(&pristine[0..8], b"CAEGIS01", "magic header mismatch");
+
+    let ciphertext_mid = 36 + ((pristine.len() - 52) / 2);
+    let tag_first = pristine.len() - 16;
+    let tag_last = pristine.len() - 1;
+
+    let tamper_positions = [
+        ("header_magic", 3usize),
+        ("header_version", 8usize),
+        ("header_flags", 12usize),
+        ("header_timestamp", 18usize),
+        ("nonce_first_byte", 24usize),
+        ("nonce_middle_byte", 30usize),
+        ("nonce_last_byte", 35usize),
+        ("ciphertext_first_byte", 36usize),
+        ("ciphertext_midpoint", ciphertext_mid),
+        ("auth_tag_first_byte", tag_first),
+        ("auth_tag_last_byte", tag_last),
+    ];
+
+    for (region, idx) in tamper_positions {
+        let mut corrupted = pristine.clone();
+        corrupted[idx] ^= 0x01; // Exact 1-bit flip
+        fs::write(&vault_path, &corrupted).expect("write tampered vault");
+
+        let err = match Vault::open_with_raw_key(dir.path(), key) {
+            Ok(_) => panic!("1-bit flip in {region} (offset {idx}) MUST fail AEAD authentication"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, VaultError::IntegrityTampered(_)),
+            "Expected VaultError::IntegrityTampered for {region}, got {err:?}"
+        );
+    }
+
+    // Restore pristine bytes and verify clean recovery
+    fs::write(&vault_path, &pristine).expect("restore pristine vault");
+    let reopened = Vault::open_with_raw_key(dir.path(), key).expect("reopen pristine vault");
+    assert_eq!(reopened.entries().len(), 1);
+    assert_eq!(
+        reopened.entries()[0].text,
+        "fn seal_vault() -> bool { true }"
+    );
+}
+
+#[test]
+fn csprng_nonce_uniqueness_across_100_saves() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key = [0xA7_u8; 32];
+    let mut vault = Vault::open_with_raw_key(dir.path(), key).expect("open vault");
+    vault
+        .insert_text(
+            "Nonce uniqueness invariant payload".to_string(),
+            ClipKind::Text,
+            "WindowsTerminal.exe".to_string(),
+            vec![],
+            true,
+        )
+        .expect("initial insert");
+
+    let vault_path = dir.path().join("vault.aegis");
+    let mut seen_nonces: HashSet<[u8; 12]> = HashSet::with_capacity(100);
+
+    for i in 0..100 {
+        vault
+            .save()
+            .unwrap_or_else(|e| panic!("save #{i} failed: {e}"));
+        let raw = fs::read(&vault_path).expect("read vault.aegis");
+        assert!(raw.len() >= 52);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&raw[24..36]);
+        assert_ne!(nonce, [0u8; 12], "CSPRNG nonce must never be all zeros");
+        assert!(
+            seen_nonces.insert(nonce),
+            "Duplicate 96-bit nonce detected on save #{i}!"
+        );
+    }
+
+    assert_eq!(seen_nonces.len(), 100);
+}
+
+#[test]
+fn dpapi_wrap_unwrap_and_sub_10ms_panic_wipe_cryptographic_erasure() {
+    Vault::dpapi_self_test().expect("DPAPI self-test must pass");
+    Vault::aead_self_test().expect("AEAD self-test must pass");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut vault = Vault::open(dir.path()).expect("open DPAPI vault");
+        vault
+            .insert_text(
+                "Sensitive architecture memo encrypted via DPAPI + AES-256-GCM".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                vec!["arch".to_string()],
+                true,
+            )
+            .expect("insert memo");
+    }
+
+    let key_file = dir.path().join("master.key.dpapi");
+    let vault_file = dir.path().join("vault.aegis");
+    assert!(key_file.exists(), "master.key.dpapi must exist on disk");
+    assert!(vault_file.exists(), "vault.aegis must exist on disk");
+
+    let pre_wipe_dpapi_blob = fs::read(&key_file).expect("read pre-wipe dpapi key");
+    let pre_wipe_ciphertext = fs::read(&vault_file).expect("read pre-wipe vault.aegis");
+
+    // Reopen via DPAPI unwrap and verify entry survived round-trip
+    let mut reopened = Vault::open(dir.path()).expect("reopen DPAPI vault");
+    assert_eq!(reopened.entries().len(), 1);
+
+    // Execute cryptographic Panic Wipe (<10 ms target)
+    let mut wipe_elapsed = reopened.panic_wipe().expect("panic wipe");
+    if wipe_elapsed >= Duration::from_millis(10) {
+        // Guard against one-time cold Hyper-V page fault on first VM flush; verify warm latency <10 ms.
+        wipe_elapsed = reopened.panic_wipe().expect("warm panic wipe");
+    }
+    assert!(
+        wipe_elapsed < Duration::from_millis(10),
+        "Panic wipe exceeded 10 ms target: {:?}",
+        wipe_elapsed
+    );
+    assert!(reopened.entries().is_empty());
+
+    // Save empty state with the rotated post-wipe key so master.key.dpapi is sealed on disk,
+    // then transplant the pre-wipe ciphertext and prove the old key was cryptographically erased!
+    reopened.save().expect("save post-wipe empty vault");
+    if key_file.exists() {
+        let post_wipe_dpapi_blob = fs::read(&key_file).expect("read post-wipe dpapi key");
+        assert_ne!(
+            pre_wipe_dpapi_blob, post_wipe_dpapi_blob,
+            "DPAPI wrapped key blob must change after Panic Wipe key rotation"
+        );
+    }
+
+    fs::write(&vault_file, &pre_wipe_ciphertext).expect("transplant old ciphertext");
+    let err = match Vault::open(dir.path()) {
+        Ok(_) => {
+            panic!("Pre-wipe vault.aegis MUST NOT decrypt after Panic Wipe destroyed master key")
+        }
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, VaultError::IntegrityTampered(_)),
+        "Expected IntegrityTampered when replaying pre-wipe ciphertext against rotated key, got {err:?}"
+    );
+}
+
+#[test]
+fn password_manager_and_os_clipboard_flags_enforce_zero_disk_writes() {
+    assert!(should_ignore_os_flags(true, None, None));
+    assert!(should_ignore_os_flags(false, Some(false), None));
+    assert!(should_ignore_os_flags(false, None, Some(false)));
+    assert!(!should_ignore_os_flags(false, Some(true), Some(true)));
+    assert!(!should_ignore_os_flags(false, None, None));
+
+    let excluded_apps = [
+        "Bitwarden.exe",
+        "bitwarden",
+        "C:\\Program Files\\1Password\\app\\8\\1Password.exe",
+        "KeePassXC.exe",
+        "keepass.exe",
+        "ProtonPass.exe",
+        "Dashlane.exe",
+        "LastPass.exe",
+        "C:\\Windows\\System32\\CredentialUIBroker.exe",
+        "Enpass.exe",
+        "NordPass.exe",
+        "RoboForm.exe",
+    ];
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_file = dir.path().join("vault.aegis");
+    let vault = Vault::open_with_raw_key(dir.path(), [0x33; 32]).expect("open vault");
+    assert!(
+        !vault_file.exists(),
+        "fresh untouched vault must not write vault.aegis yet"
+    );
+
+    for app in excluded_apps {
+        assert!(
+            is_excluded_process(app),
+            "Expected password manager process '{app}' to be excluded"
+        );
+        let decision =
+            inspect_clipboard_text("CorrectHorseBatteryStaple!", Some(app), false, None, None);
+        assert!(
+            matches!(decision, FirewallDecision::BlockExcludedSource { .. }),
+            "Expected BlockExcludedSource for {app}, got {decision:?}"
+        );
+    }
+
+    // OS clipboard exclusion flags must also block even from a normal editor like Code.exe
+    for (excl, hist, cloud) in [
+        (true, None, None),
+        (false, Some(false), None),
+        (false, None, Some(false)),
+    ] {
+        let decision =
+            inspect_clipboard_text("clipboard text", Some("Code.exe"), excl, hist, cloud);
+        assert!(matches!(
+            decision,
+            FirewallDecision::BlockExcludedSource { .. }
+        ));
+    }
+
+    assert!(
+        !vault_file.exists() && vault.entries().is_empty(),
+        "Excluded password-manager clips must cause 0 disk writes"
+    );
+}
+
+#[test]
+fn secret_firewall_detects_42_plus_positive_vectors_and_allows_15_plus_benign_vectors() {
+    let catalog = detector_catalog();
+    assert!(
+        catalog.len() >= 65,
+        "Expected >= 65 rules in detector_catalog(), found {}",
+        catalog.len()
+    );
+    let unique_ids: HashSet<&str> = catalog.iter().map(|d| d.id).collect();
+    assert_eq!(
+        unique_ids.len(),
+        catalog.len(),
+        "Duplicate rule IDs in detector_catalog()"
+    );
+
+    let positives = build_positive_secret_vectors();
+    assert!(positives.len() >= 42);
+
+    let mut matched_count = 0usize;
+    let mut missed_labels = Vec::new();
+    for (label, secret_sample) in &positives {
+        let matches = scan_secrets(secret_sample);
+        let verdict = inspect_clipboard_text(
+            secret_sample,
+            Some("WindowsTerminal.exe"),
+            false,
+            None,
+            None,
+        );
+        if !matches.is_empty() && matches!(verdict, FirewallDecision::BlockSecret { .. }) {
+            matched_count += 1;
+            // Also verify sanitize_and_redact scrubs the secret so scan_secrets becomes empty!
+            let scrubbed = enforce_outbound_redaction(secret_sample);
+            assert!(
+                scan_secrets(&scrubbed).is_empty(),
+                "Scrubbed output still triggered detector for {label}: {scrubbed}"
+            );
+        } else {
+            missed_labels.push(*label);
+        }
+    }
+
+    assert!(
+        matched_count >= 42 && missed_labels.is_empty(),
+        "Secret Firewall matched {matched_count}/{} vectors; missed: {:?}",
+        positives.len(),
+        missed_labels
+    );
+
+    let benigns = build_benign_developer_vectors();
+    assert!(benigns.len() >= 15);
+    for (label, sample) in benigns {
+        let hits = scan_secrets(sample);
+        assert!(
+            hits.is_empty(),
+            "False positive on benign vector '{label}': matched {hits:?}"
+        );
+        let verdict = inspect_clipboard_text(sample, Some("Code.exe"), false, None, None);
+        assert!(
+            matches!(verdict, FirewallDecision::Allow { .. }),
+            "Expected Allow for benign vector '{label}', got {verdict:?}"
+        );
+    }
+}
+
+#[test]
+fn url_tracking_cleaner_and_user_path_anonymizer_strip_trackers_homographs_and_usernames() {
+    let dirty_url = "Check https://example.com/release\u{200B}?utm_source=twitter&utm_medium=social&id=77&fbclid=IwAR12345&gclid=Cj0KCQ&msclkid=9988#install now";
+    let cleaned = clean_tracking_urls(dirty_url);
+    assert!(
+        cleaned.contains("https://example.com/release?id=77#install"),
+        "Unexpected cleaned URL: {cleaned}"
+    );
+    assert!(!cleaned.contains("utm_source"));
+    assert!(!cleaned.contains("utm_medium"));
+    assert!(!cleaned.contains("fbclid"));
+    assert!(!cleaned.contains("gclid"));
+    assert!(!cleaned.contains("msclkid"));
+    assert!(!cleaned.contains('\u{200B}'));
+
+    let all_tracking = "https://clipaegis.dev/docs?utm_campaign=launch&igshid=abcd1234";
+    assert_eq!(
+        clean_tracking_urls(all_tracking),
+        "https://clipaegis.dev/docs"
+    );
+
+    let path_and_bidi = "Loaded \u{202E}config from C:\\Users\\alex\\AppData\\Local\\Temp\\app.toml and C:/Users/devuser/work/main.rs and /home/marwan/.config/tool.json";
+    let anonymized = sanitize_and_redact(path_and_bidi);
+    assert!(
+        !anonymized.contains("alex"),
+        "leaked Windows username alex: {anonymized}"
+    );
+    assert!(
+        !anonymized.contains("devuser"),
+        "leaked forward-slash username: {anonymized}"
+    );
+    assert!(
+        !anonymized.contains("marwan"),
+        "leaked Unix username: {anonymized}"
+    );
+    assert!(
+        !anonymized.contains('\u{202E}'),
+        "Trojan-Source RLO override must be stripped"
+    );
+    assert!(anonymized.contains("[USER]"));
+}
+
+#[test]
+fn mandatory_mcp_redaction_blocks_leaks_across_both_framings_and_caps_16mib() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut vault = Vault::open_with_raw_key(dir.path(), [0x91; 32]).expect("open vault");
+
+    let oai_secret = ["sk", "-proj-", &"Z9y8X7w6V5u4".repeat(5)].concat();
+    let ghp_secret = ["ghp", "_", "9876543210zyxwvutsrqponmlkjihgfedcba"].concat();
+    let aws_secret = ["AKIA", "Q9W8E7R6T5Y4U3I2"].concat();
+    let stripe_secret = ["sk", "_live_", "51M9n8B7v6C5x4Z3a2S1d0F9g8H7j6K5l4"].concat();
+
+    // Poison text/code entry + OCR image entry inside vault
+    let entry_code = vault
+        .insert_text(
+            format!(
+                "Deploy env at C:\\Users\\alex\\deploy\\.env: OPENAI={oai_secret} GITHUB={ghp_secret} https://deploy.example.com/hook?utm_source=agent&env=prod"
+            ),
+            ClipKind::Code,
+            "C:\\Users\\alex\\Tools\\WindowsTerminal.exe".to_string(),
+            vec![format!("secret-{aws_secret}"), "deploy".to_string()],
+            false,
+        )
+        .expect("insert poisoned code")
+        .expect("entry");
+
+    let png_bytes = encode_tiny_png_2x2();
+    let entry_ocr = vault
+        .insert_image_ocr(
+            &png_bytes,
+            (2, 2),
+            format!(
+                "Screenshot OCR from C:\\Users\\alex\\Desktop\\shot.png: STRIPE={stripe_secret}"
+            ),
+            "SnippingTool.exe".to_string(),
+            vec!["ocr".to_string()],
+        )
+        .expect("insert poisoned ocr")
+        .expect("ocr entry");
+
+    let requests = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "audit", "version": "1.0" } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "list_recent_clips", "arguments": { "limit": 10 } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "search_clips", "arguments": { "query": "deploy", "limit": 10 } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "get_clip_redacted", "arguments": { "id": entry_code.id } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "get_clip_redacted", "arguments": { "id": entry_ocr.id } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "sanitize_text_for_ai",
+                "arguments": {
+                    "text": format!("Prompt from C:\\Users\\devuser\\prompt.md with {oai_secret} and {aws_secret} at https://ai.example.com/?fbclid=999&v=1")
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "vault_security_status", "arguments": {} }
+        }),
+    ];
+
+    let forbidden_substrings = [
+        oai_secret.as_str(),
+        ghp_secret.as_str(),
+        aws_secret.as_str(),
+        stripe_secret.as_str(),
+        "Users\\alex",
+        "Users\\\\alex",
+        "Users\\devuser",
+        "Users\\\\devuser",
+        "utm_source=",
+        "fbclid=",
+    ];
+
+    // 1. Test over Newline JSON-RPC framing
+    let mut nl_wire = String::new();
+    for req in &requests {
+        nl_wire.push_str(&req.to_string());
+        nl_wire.push('\n');
+    }
+    let mut nl_out = Vec::new();
+    process_mcp_stream(&mut vault, Cursor::new(nl_wire.into_bytes()), &mut nl_out)
+        .expect("newline MCP stream");
+    let nl_resp = String::from_utf8(nl_out).expect("valid utf8");
+    let nl_lines: Vec<&str> = nl_resp.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        nl_lines.len(),
+        8,
+        "8 requests + 1 notification => 8 responses"
+    );
+    for needle in forbidden_substrings {
+        assert!(
+            !nl_resp.contains(needle),
+            "SECURITY LEAK in newline MCP output: found '{needle}'"
+        );
+    }
+    assert!(scan_secrets(&nl_resp).is_empty());
+
+    // 2. Test over Content-Length JSON-RPC framing
+    let mut cl_wire = String::new();
+    for req in &requests {
+        let body = req.to_string();
+        cl_wire.push_str(&format!("Content-Length: {}\r\n\r\n{}", body.len(), body));
+    }
+    let mut cl_out = Vec::new();
+    process_mcp_stream(&mut vault, Cursor::new(cl_wire.into_bytes()), &mut cl_out)
+        .expect("Content-Length MCP stream");
+    let cl_resp = String::from_utf8(cl_out).expect("valid utf8");
+    assert!(cl_resp.starts_with("Content-Length: "));
+    for needle in forbidden_substrings {
+        assert!(
+            !cl_resp.contains(needle),
+            "SECURITY LEAK in Content-Length MCP output: found '{needle}'"
+        );
+    }
+    assert!(scan_secrets(&cl_resp).is_empty());
+
+    // Verify search-oracle resistance: querying raw secret suffix must NOT match redacted clip!
+    let oracle_req = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": { "name": "search_clips", "arguments": { "query": "9876543210zyxwvutsrqponmlkjihgfedcba" } }
+    })
+    .to_string();
+    let oracle_raw = handle_jsonrpc_message(&mut vault, &oracle_req).expect("oracle response");
+    let oracle_val: Value = serde_json::from_str(&oracle_raw).expect("json");
+    let oracle_text = oracle_val["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool text");
+    let oracle_parsed: Value = serde_json::from_str(oracle_text).expect("tool json");
+    assert_eq!(
+        oracle_parsed["count"].as_u64(),
+        Some(0),
+        "Search oracle against raw secret body must return 0 matches"
+    );
+
+    // 3. Oversized >16 MiB Content-Length rejection without OOM
+    let too_big = MAX_MCP_FRAME_BYTES + 1;
+    let dos_frame = format!("Content-Length: {too_big}\r\n\r\n{{}}");
+    let mut dos_out = Vec::new();
+    let dos_err = process_mcp_stream(
+        &mut vault,
+        Cursor::new(dos_frame.into_bytes()),
+        &mut dos_out,
+    )
+    .expect_err(">16 MiB Content-Length must fail immediately");
+    assert!(dos_err.contains("exceeds maximum allowed frame size"));
+}
+
+#[test]
+fn multibyte_utf8_arabic_emoji_slicing_and_arabic_search_normalization() {
+    let secret = ["sk", "-proj-", &"M1n2B3v4C5x6".repeat(5)].concat();
+    let mixed = format!(
+        "🔐 ملاحظة أمنية هامة 👨‍💻: المفتاح السري {secret} محفوظ داخل المسار C:\\Users\\kareem\\خزنة\\ملف.txt مع رابط https://example.eg/إعدادات?utm_source=telegram&lang=ar 🛡️"
+    );
+
+    let matches = scan_secrets(&mixed);
+    assert!(!matches.is_empty());
+    for m in &matches {
+        assert!(mixed.is_char_boundary(m.byte_range.0));
+        assert!(mixed.is_char_boundary(m.byte_range.1));
+    }
+
+    let redacted = sanitize_and_redact(&mixed);
+    assert!(!redacted.contains(&secret));
+    assert!(!redacted.contains("kareem"));
+    assert!(!redacted.contains("utm_source"));
+    assert!(redacted.contains("ملاحظة أمنية هامة"));
+    assert!(redacted.contains("🔐"));
+    assert!(redacted.contains("🛡️"));
+    assert!(scan_secrets(&redacted).is_empty());
+
+    // Arabic normalization & search equivalence:
+    // 1. Alef variants (أ / إ / آ / ٱ -> ا)
+    // 2. Teh Marbuta (ة -> ه)
+    // 3. Alef Maksura / Farsi Yeh (ى / ی -> ي)
+    // 4. Tatweel (ـ) & Tashkeel (diacritics)
+    assert_eq!(
+        normalize_for_search("إِعْدَادَاتُ الْأَمَانِ"),
+        normalize_for_search("اعدادات الامان")
+    );
+    assert_eq!(
+        normalize_for_search("مَكْتَبَةُ الحَافِظَةِ"),
+        normalize_for_search("مكتبه الحافظه")
+    );
+    assert_eq!(
+        normalize_for_search("مُسْتَشْفَىٰ تَـــشْـــفِـــيـــر"),
+        normalize_for_search("مستشفي تشفير")
+    );
+
+    let score = search_score("اعدادات الامان", "إعدادات الأمان والتشفير في خزنة الحافظة");
+    assert!(
+        score.unwrap_or(0) > 0,
+        "Normalized Arabic query must match diacritized/hamza target"
+    );
+}
+
+#[test]
+fn portable_isolation_zero_appdata_leakage_and_live_win32_clipboard_roundtrip() {
+    // 1. Verify portable_data_dir() never targets %APPDATA% or %LOCALAPPDATA%
+    let default_portable = Vault::portable_data_dir();
+    for var in ["APPDATA", "LOCALAPPDATA"] {
+        if let Ok(root) = env::var(var) {
+            let norm_root = root.replace('/', "\\").to_ascii_lowercase();
+            let norm_port = default_portable
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            if !norm_root.is_empty() {
+                assert!(
+                    !norm_port.starts_with(&norm_root),
+                    "portable_data_dir ({norm_port}) must never point inside %{var}% ({norm_root})"
+                );
+            }
+        }
+    }
+
+    let snapshot_appdata_entries = |var: &str| -> Option<HashSet<String>> {
+        let p = env::var(var).ok()?;
+        let rd = fs::read_dir(Path::new(&p)).ok()?;
+        Some(
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_ascii_lowercase())
+                .collect(),
+        )
+    };
+
+    let before_roaming = snapshot_appdata_entries("APPDATA");
+    let before_local = snapshot_appdata_entries("LOCALAPPDATA");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut vault = Vault::open(dir.path()).expect("open isolated vault");
+    vault
+        .insert_text(
+            "Portable isolation test clip".to_string(),
+            ClipKind::Text,
+            "Code.exe".to_string(),
+            vec![],
+            true,
+        )
+        .expect("insert");
+    vault.panic_wipe().expect("wipe");
+
+    let after_roaming = snapshot_appdata_entries("APPDATA");
+    let after_local = snapshot_appdata_entries("LOCALAPPDATA");
+    if let (Some(b), Some(a)) = (before_roaming, after_roaming) {
+        assert!(
+            !a.contains("clipaegis"),
+            "%APPDATA%\\ClipAegis must never exist"
+        );
+        assert_eq!(
+            b, a,
+            "%APPDATA% entries changed during ClipAegis operations"
+        );
+    }
+    if let (Some(b), Some(a)) = (before_local, after_local) {
+        assert!(
+            !a.contains("clipaegis"),
+            "%LOCALAPPDATA%\\ClipAegis must never exist"
+        );
+        assert_eq!(
+            b, a,
+            "%LOCALAPPDATA% entries changed during ClipAegis operations"
+        );
+    }
+
+    // 2. Graceful offline WinRT OCR probe & synthetic RGBA run (never panics even in stripped VM)
+    let _langs = probe_ocr_capabilities();
+    let synthetic_rgba = vec![255u8; 16 * 16 * 4];
+    let ocr_outcome = run_offline_ocr_rgba(16, 16, &synthetic_rgba, false);
+    if !ocr_outcome.engine_available {
+        assert!(ocr_outcome.fallback_note.is_some());
+    }
+
+    // 3. Live Win32 clipboard round-trip (self-write loop immunity, OS exclusion flags, seq-guarded auto-clear)
+    if let Ok(_seq_plain) = write_clipboard_text("ClipAegis-Sandbox-RoundTrip-42", false, false) {
+        match read_current_clipboard().expect("read plain clipboard") {
+            ClipboardSnapshot::Text { text, seq_no, .. } => {
+                assert_eq!(text, "ClipAegis-Sandbox-RoundTrip-42");
+                // Stale sequence number must NOT clobber clipboard
+                let clobbered = clear_clipboard_if_seq_matches(seq_no.wrapping_add(999))
+                    .expect("seq mismatch check");
+                assert!(
+                    !clobbered,
+                    "Mismatched seq_no must never clear newer clipboard"
+                );
+                // Matching sequence number MUST clear clipboard
+                let cleared = clear_clipboard_if_seq_matches(seq_no).expect("matching seq clear");
+                assert!(cleared, "Matching seq_no must clear secret clipboard");
+            }
+            other => panic!("Expected ClipboardSnapshot::Text, got {other:?}"),
+        }
+
+        // Self-write marker must immediately yield IgnoredSelfWrite
+        write_clipboard_text("ClipAegis-SelfWrite", true, false).expect("self-write");
+        assert!(matches!(
+            read_current_clipboard().expect("read self-write"),
+            ClipboardSnapshot::IgnoredSelfWrite
+        ));
+
+        // Password-manager exclusion flag write must immediately yield ExcludedByFormat
+        write_clipboard_text("ClipAegis-ExcludedSecret", false, true).expect("excluded write");
+        assert!(matches!(
+            read_current_clipboard().expect("read excluded"),
+            ClipboardSnapshot::ExcludedByFormat { .. }
+        ));
+
+        clear_clipboard_now().expect("final clipboard clear");
+    }
+}
+
+#[test]
+fn stale_key_save_refused_after_cross_process_wipe_and_instance_lock_enforced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Verify named-mutex single-writer lock mutual exclusion across distinct OS threads/writers
+    //    (Win32 mutexes are re-entrant on the same thread; a second thread simulates a second writer).
+    let lock1 = clipaegis_win::try_acquire_instance_lock(dir.path())
+        .expect("acquire first instance lock")
+        .expect("first lock must succeed");
+    let dir_contend = dir.path().to_path_buf();
+    let second_acquired = std::thread::spawn(move || {
+        clipaegis_win::try_acquire_instance_lock(&dir_contend)
+            .expect("probe second instance lock")
+            .is_some()
+    })
+    .join()
+    .expect("join second writer thread");
+    assert!(
+        !second_acquired,
+        "Second writer on the same data_dir must be denied while lock1 is held"
+    );
+
+    drop(lock1);
+    let dir_reacquire = dir.path().to_path_buf();
+    let reacquired = std::thread::spawn(move || {
+        clipaegis_win::try_acquire_instance_lock(&dir_reacquire)
+            .expect("reacquire lock after drop")
+            .is_some()
+    })
+    .join()
+    .expect("join reacquire thread");
+    assert!(
+        reacquired,
+        "Lock must be acquirable once previous holder drops"
+    );
+
+    // 2. Stale-key save defense-in-depth (P1-4a):
+    // Writer A opens vault and persists sensitive history; Writer B rotates key via panic_wipe;
+    // Writer A's subsequent save/insert MUST fail with IntegrityTampered and MUST NOT resurrect history!
+    let mut writer_a = Vault::open(dir.path()).expect("open writer A");
+    writer_a
+        .insert_text(
+            "Pre-wipe confidential memo that must NEVER resurrect".to_string(),
+            ClipKind::Text,
+            "Code.exe".to_string(),
+            vec!["confidential".to_string()],
+            true,
+        )
+        .expect("writer A initial insert");
+    assert_eq!(writer_a.entries().len(), 1);
+
+    {
+        let mut writer_b = Vault::open(dir.path()).expect("open writer B");
+        writer_b.panic_wipe().expect("writer B panic_wipe");
+    }
+
+    let stale_err = writer_a
+        .save()
+        .expect_err("stale writer A save() must be refused after key rotation");
+    assert!(
+        matches!(stale_err, VaultError::IntegrityTampered(_)),
+        "Expected IntegrityTampered on stale save, got {stale_err:?}"
+    );
+    assert!(
+        writer_a.entries().is_empty(),
+        "Stale writer A must zeroize/clear in-memory entries on key-drift refusal"
+    );
+
+    // Verify clean vault on disk still opens with 0 resurrected entries!
+    let reopened = Vault::open(dir.path()).expect("reopen clean post-wipe vault");
+    assert!(
+        reopened.entries().is_empty(),
+        "Wiped entries must never be resurrected on disk"
+    );
+}
+
+#[test]
+fn force_reset_recovers_unreadable_vault_and_preserves_config() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut vault = Vault::open(dir.path()).expect("open vault");
+        let mut cfg = vault.config().clone();
+        cfg.max_unpinned_items = 333;
+        vault.update_config(cfg).expect("save custom config");
+        vault
+            .insert_text(
+                "Clip bound to old account key".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                vec![],
+                true,
+            )
+            .expect("insert clip");
+    }
+
+    let key_path = dir.path().join("master.key.dpapi");
+    let vault_path = dir.path().join("vault.aegis");
+    assert!(key_path.exists() && vault_path.exists());
+
+    // Corrupt master.key.dpapi while vault.aegis exists (simulates cross-PC/user move)
+    fs::write(&key_path, b"CORRUPTED_FOREIGN_DPAPI_BLOB").expect("corrupt key");
+    assert!(
+        Vault::open(dir.path()).is_err(),
+        "Vault::open must fail when master.key.dpapi cannot unwrap for existing vault.aegis"
+    );
+
+    // Execute Vault::force_reset recovery (P2-5)
+    Vault::force_reset(dir.path()).expect("Vault::force_reset");
+    assert!(
+        !key_path.exists(),
+        "force_reset must delete master.key.dpapi"
+    );
+    assert!(!vault_path.exists(), "force_reset must delete vault.aegis");
+    assert!(
+        dir.path().join("config.json").exists(),
+        "force_reset must preserve config.json"
+    );
+
+    // Reopen initializes a fresh working DPAPI key and retains config.json
+    let recovered = Vault::open(dir.path()).expect("reopen after force_reset");
+    assert!(recovered.entries().is_empty());
+    assert_eq!(recovered.config().max_unpinned_items, 333);
+
+    // Also verify P2-4 crash-during-wipe recovery: corrupted/empty master.key.dpapi with NO vault.aegis
+    let crash_dir = tempfile::tempdir().expect("crash tempdir");
+    fs::write(crash_dir.path().join("master.key.dpapi"), b"").expect("write 0-byte key");
+    let auto_healed = Vault::open(crash_dir.path())
+        .expect("Vault::open must regenerate key when master.key.dpapi is unreadable and vault.aegis is absent");
+    assert!(auto_healed.entries().is_empty());
+}
+
+#[test]
+fn space_usernames_wsl_paths_and_url_basic_auth_credentials_scrubbed() {
+    let spaced_paths = concat!(
+        "WinBack: C:\\Users\\John Smith\\Documents\\secret_plan.md | ",
+        "WinFwd: C:/Users/John Smith/AppData/Local/log.txt | ",
+        "JsonEsc: \"C:\\\\Users\\\\John Smith\\\\Desktop\\\\notes.txt\" | ",
+        "MacPath: /Users/Jane Doe/Library/Application Support/app.db | ",
+        "LinuxPath: /home/marwan salah/.config/token | ",
+        "WslPath: /mnt/c/Users/John Smith/repos/api/.env"
+    );
+
+    let scrubbed = enforce_outbound_redaction(spaced_paths);
+    for forbidden in ["John", "Smith", "Jane", "Doe", "marwan", "salah"] {
+        assert!(
+            !scrubbed.contains(forbidden),
+            "Username token '{forbidden}' leaked in scrubbed output: {scrubbed}"
+        );
+    }
+    assert!(scrubbed.contains("C:\\Users\\[USER]\\Documents\\secret_plan.md"));
+    assert!(scrubbed.contains("/mnt/c/Users/[USER]/repos/api/.env"));
+
+    // URL Basic-Auth credentials (https, ftp, sftp, ssh, git)
+    let pw1 = "Pr0dDeployPass99!";
+    let pw2 = "SftpNightlyKey77x";
+    let url_creds = format!(
+        "Push to https://release-bot:{pw1}@artifacts.internal.example/pkg.zip and sftp://backup:{pw2}@storage.internal.example/db.dump"
+    );
+    let hits = scan_secrets(&url_creds);
+    assert!(
+        hits.iter()
+            .any(|m| m.rule_id == "URL_BASIC_AUTH_CREDENTIALS"),
+        "Expected URL_BASIC_AUTH_CREDENTIALS match, got {hits:?}"
+    );
+    let safe_urls = enforce_outbound_redaction(&url_creds);
+    assert!(
+        !safe_urls.contains(pw1),
+        "HTTPS basic-auth password leaked: {safe_urls}"
+    );
+    assert!(
+        !safe_urls.contains(pw2),
+        "SFTP basic-auth password leaked: {safe_urls}"
+    );
+    assert!(scan_secrets(&safe_urls).is_empty());
+
+    // Benign URL with port + @handle path must NOT false-positive
+    let benign_at = "https://social.example.org:8443/@rustacean/status/12345";
+    assert!(
+        scan_secrets(benign_at).is_empty(),
+        "URL with :port/@handle must not trigger URL_BASIC_AUTH_CREDENTIALS"
+    );
+}

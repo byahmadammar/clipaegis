@@ -1,0 +1,1527 @@
+//! `clipaegis-crypto`: Zero-cloud encrypted-at-rest clipboard vault for ClipAegis.
+//!
+//! Combines Windows DPAPI (`CryptProtectData` / `CryptUnprotectData` with
+//! `CRYPTPROTECT_UI_FORBIDDEN`) key wrapping, AES-256-GCM authenticated encryption
+//! with header AAD binding, crash-safe atomic `FlushFileBuffers` + `MoveFileExW`
+//! durability, zero `%APPDATA%` footprint, and `<10 ms` cryptographic Panic Wipe.
+
+mod aead_format;
+mod dpapi;
+mod fs_atomic;
+
+use std::env;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
+
+pub use aead_format::{
+    VAULT_FLAGS, VAULT_HEADER_LEN, VAULT_MAGIC, VAULT_NONCE_LEN, VAULT_TAG_LEN, VAULT_VERSION,
+};
+
+const VAULT_FILENAME: &str = "vault.aegis";
+const MASTER_KEY_FILENAME: &str = "master.key.dpapi";
+const CONFIG_FILENAME: &str = "config.json";
+
+const POISON_NONE: u8 = 0;
+const POISON_INCOMPLETE_WIPE: u8 = 1;
+const POISON_EXTERNAL_KEY_ROTATION: u8 = 2;
+
+/// Content classification for an encrypted clipboard vault entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipKind {
+    Text,
+    Code,
+    Link,
+    ImageOcr,
+}
+
+impl ClipKind {
+    /// Parses a kind hint string (`"code"`, `"link"`, `"image"` / `"image_ocr"`, fallback `Text`).
+    pub fn from_hint(hint: &str) -> Self {
+        match hint.trim().to_ascii_lowercase().as_str() {
+            "code" => Self::Code,
+            "link" => Self::Link,
+            "image" | "image_ocr" => Self::ImageOcr,
+            _ => Self::Text,
+        }
+    }
+
+    /// Returns the canonical lowercase string identifier for this kind.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Code => "code",
+            Self::Link => "link",
+            Self::ImageOcr => "image_ocr",
+        }
+    }
+}
+
+impl fmt::Display for ClipKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Single clipboard entry persisted inside the AES-256-GCM encrypted vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipEntry {
+    pub id: String,
+    pub sha256_hex: String,
+    pub kind: ClipKind,
+    pub text: String,
+    pub ocr_text: Option<String>,
+    pub image_png_b64: Option<String>,
+    pub image_dims: Option<(u32, u32)>,
+    pub source_app: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub pinned: bool,
+    pub tags: Vec<String>,
+    pub char_count: usize,
+    pub sanitized: bool,
+}
+
+impl ClipEntry {
+    fn zeroize_contents(&mut self) {
+        self.id.zeroize();
+        self.sha256_hex.zeroize();
+        self.text.zeroize();
+        if let Some(ocr) = self.ocr_text.as_mut() {
+            ocr.zeroize();
+        }
+        self.ocr_text = None;
+        if let Some(img) = self.image_png_b64.as_mut() {
+            img.zeroize();
+        }
+        self.image_png_b64 = None;
+        self.image_dims = None;
+        self.source_app.zeroize();
+        self.created_at_ms.zeroize();
+        self.updated_at_ms.zeroize();
+        self.pinned.zeroize();
+        for tag in &mut self.tags {
+            tag.zeroize();
+        }
+        self.tags.clear();
+        self.char_count.zeroize();
+        self.sanitized.zeroize();
+    }
+}
+
+/// Non-secret vault operational settings stored in `<data_dir>/config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultConfig {
+    pub max_unpinned_items: usize,
+    pub auto_clear_secrets_secs: u64,
+    pub incognito_paused: bool,
+    pub language_ar: bool,
+    pub blocked_secrets_count: u64,
+}
+
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self {
+            max_unpinned_items: 500,
+            auto_clear_secrets_secs: 30,
+            incognito_paused: false,
+            language_ar: false,
+            blocked_secrets_count: 0,
+        }
+    }
+}
+
+/// Errors returned by [`Vault`] cryptographic, DPAPI, and storage operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultError {
+    Io(String),
+    Dpapi(String),
+    Crypto(String),
+    IntegrityTampered(String),
+    Serialization(String),
+}
+
+impl fmt::Display for VaultError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "vault I/O error: {msg}"),
+            Self::Dpapi(msg) => write!(f, "Windows DPAPI error: {msg}"),
+            Self::Crypto(msg) => write!(f, "cryptographic error: {msg}"),
+            Self::IntegrityTampered(msg) => write!(f, "vault integrity tampered: {msg}"),
+            Self::Serialization(msg) => write!(f, "vault serialization error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for VaultError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyMode {
+    Dpapi,
+    RawKey,
+}
+
+/// Encrypted-at-rest clipboard vault backed by Windows DPAPI + AES-256-GCM.
+pub struct Vault {
+    data_dir: PathBuf,
+    key_mode: KeyMode,
+    master_key: Zeroizing<[u8; 32]>,
+    dpapi_key_sha256: Option<[u8; 32]>,
+    poison_state: AtomicU8,
+    entries: Vec<ClipEntry>,
+    config: VaultConfig,
+    last_ts_ms: i64,
+}
+
+impl Drop for Vault {
+    fn drop(&mut self) {
+        self.master_key.zeroize();
+        for entry in &mut self.entries {
+            entry.zeroize_contents();
+        }
+        self.entries.clear();
+    }
+}
+
+impl Vault {
+    /// Resolves the portable data directory without ever reading or writing
+    /// `%APPDATA%`, `%LOCALAPPDATA%`, or the Windows Registry.
+    ///
+    /// Checks `CLIPAEGIS_DATA_DIR` first; otherwise defaults to `<current_exe_dir>/data`.
+    pub fn portable_data_dir() -> PathBuf {
+        let env_override = env::var_os("CLIPAEGIS_DATA_DIR");
+        let exe_path = env::current_exe().ok();
+        resolve_portable_data_dir_with(env_override.as_deref(), exe_path.as_deref())
+    }
+
+    /// Opens (or initializes) a DPAPI-backed encrypted vault inside `data_dir`.
+    ///
+    /// If `master.key.dpapi` is empty or DPAPI-unreadable and `vault.aegis` does NOT exist
+    /// (e.g. after a power loss mid-wipe), a fresh DPAPI-wrapped master key is regenerated.
+    /// When `vault.aegis` exists, any missing or unreadable key file returns a hard error.
+    pub fn open(data_dir: &Path) -> Result<Self, VaultError> {
+        fs::create_dir_all(data_dir)
+            .map_err(|e| VaultError::Io(format!("failed creating vault data directory: {e}")))?;
+
+        let key_path = data_dir.join(MASTER_KEY_FILENAME);
+        let vault_path = data_dir.join(VAULT_FILENAME);
+        let vault_exists = vault_path.exists();
+
+        let (master_key, key_sha256) = if key_path.exists() {
+            let wrapped = fs::read(&key_path)
+                .map_err(|e| VaultError::Io(format!("failed reading master.key.dpapi: {e}")))?;
+            if wrapped.is_empty() {
+                if vault_exists {
+                    return Err(VaultError::Dpapi(
+                        "master.key.dpapi is empty for an existing vault.aegis container"
+                            .to_string(),
+                    ));
+                }
+                generate_and_persist_dpapi_key(&key_path)?
+            } else {
+                match dpapi::dpapi_unprotect(&wrapped) {
+                    Ok(unwrapped) => (unwrapped, sha256_array(&wrapped)),
+                    Err(err) => {
+                        if vault_exists {
+                            return Err(err);
+                        }
+                        generate_and_persist_dpapi_key(&key_path)?
+                    }
+                }
+            }
+        } else if vault_exists {
+            return Err(VaultError::Dpapi(
+                "master.key.dpapi is missing for an existing vault.aegis container".to_string(),
+            ));
+        } else {
+            generate_and_persist_dpapi_key(&key_path)?
+        };
+
+        Self::load_initialized(data_dir, KeyMode::Dpapi, master_key, Some(key_sha256))
+    }
+
+    /// Opens (or initializes) an encrypted vault inside `data_dir` using an explicit 256-bit key.
+    pub fn open_with_raw_key(data_dir: &Path, mut key: [u8; 32]) -> Result<Self, VaultError> {
+        if key.iter().all(|&b| b == 0) {
+            return Err(VaultError::Crypto(
+                "raw 256-bit master key must not be all zeros".to_string(),
+            ));
+        }
+        let master_key = Zeroizing::new(key);
+        key.zeroize();
+
+        fs::create_dir_all(data_dir)
+            .map_err(|e| VaultError::Io(format!("failed creating vault data directory: {e}")))?;
+
+        Self::load_initialized(data_dir, KeyMode::RawKey, master_key, None)
+    }
+
+    /// Zero-overwrites and deletes `master.key.dpapi`, `vault.aegis`, and `*.tmp` inside
+    /// `data_dir` without requiring DPAPI unwrap, while preserving `config.json`.
+    pub fn force_reset(data_dir: &Path) -> Result<(), VaultError> {
+        if !data_dir.exists() {
+            fs::create_dir_all(data_dir).map_err(|e| {
+                VaultError::Io(format!("failed creating vault data directory: {e}"))
+            })?;
+            return Ok(());
+        }
+
+        let key_path = data_dir.join(MASTER_KEY_FILENAME);
+        let vault_path = data_dir.join(VAULT_FILENAME);
+
+        fs_atomic::secure_zero_overwrite_and_delete_durable(&key_path)?;
+        fs_atomic::secure_zero_overwrite_and_delete_durable(&vault_path)?;
+        fs_atomic::cleanup_tmp_files(data_dir);
+        Ok(())
+    }
+
+    /// Executes an in-memory Windows DPAPI wrap/unwrap + tamper verification self-test.
+    pub fn dpapi_self_test() -> Result<(), VaultError> {
+        let key = generate_csprng_key()?;
+        let mut wrapped = dpapi::dpapi_protect(&key)?;
+        if wrapped.len() <= 32 || wrapped.as_slice() == key.as_slice() {
+            return Err(VaultError::Dpapi(
+                "DPAPI self-test produced invalid wrapped blob".to_string(),
+            ));
+        }
+
+        let unwrapped = dpapi::dpapi_unprotect(&wrapped)?;
+        if *unwrapped != *key {
+            return Err(VaultError::Dpapi(
+                "DPAPI self-test round-trip key mismatch".to_string(),
+            ));
+        }
+
+        let last_idx = wrapped.len() - 1;
+        wrapped[last_idx] ^= 0x01;
+        if dpapi::dpapi_unprotect(&wrapped).is_ok() {
+            return Err(VaultError::Dpapi(
+                "DPAPI self-test failed to reject tampered blob".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Executes an in-memory AES-256-GCM + 24-byte AAD header tamper self-test.
+    pub fn aead_self_test() -> Result<(), VaultError> {
+        let key = generate_csprng_key()?;
+        let probe = b"{\"clipaegis_aead_self_test\":true}";
+        let now_ms = Utc::now().timestamp_millis();
+
+        let sealed = aead_format::seal_vault_payload(&key, probe, now_ms)?;
+        let opened = aead_format::open_vault_payload(&key, &sealed)?;
+        if opened.as_slice() != probe {
+            return Err(VaultError::Crypto(
+                "AEAD self-test round-trip plaintext mismatch".to_string(),
+            ));
+        }
+
+        // Verify 1-bit tamper in header AAD is rejected as IntegrityTampered.
+        let mut header_tampered = sealed.clone();
+        header_tampered[0] ^= 0x01;
+        match aead_format::open_vault_payload(&key, &header_tampered) {
+            Err(VaultError::IntegrityTampered(_)) => {}
+            other => {
+                return Err(VaultError::Crypto(format!(
+                    "AEAD self-test expected IntegrityTampered on header flip, got {other:?}"
+                )));
+            }
+        }
+
+        // Verify 1-bit tamper in authentication tag is rejected as IntegrityTampered.
+        let mut tag_tampered = sealed;
+        let last = tag_tampered.len() - 1;
+        tag_tampered[last] ^= 0x80;
+        match aead_format::open_vault_payload(&key, &tag_tampered) {
+            Err(VaultError::IntegrityTampered(_)) => Ok(()),
+            other => Err(VaultError::Crypto(format!(
+                "AEAD self-test expected IntegrityTampered on tag flip, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Inserts or deduplicates a text clip entry, enforcing incognito pause, SHA-256 dedup,
+    /// pinned-safe `max_unpinned_items` retention, and atomic encrypted persistence.
+    pub fn insert_text(
+        &mut self,
+        text: String,
+        kind: ClipKind,
+        source_app: String,
+        tags: Vec<String>,
+        sanitized: bool,
+    ) -> Result<Option<ClipEntry>, VaultError> {
+        if self.config.incognito_paused || text.trim().is_empty() {
+            return Ok(None);
+        }
+        self.ensure_writable_or_zeroize_entries()?;
+
+        let sha256_hex = sha256_hex_bytes(text.as_bytes());
+        let now_ms = self.next_monotonic_ms();
+        let clean_tags = normalize_tags(tags);
+
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.sha256_hex == sha256_hex && e.kind != ClipKind::ImageOcr)
+        {
+            existing.updated_at_ms = now_ms;
+            existing.kind = kind;
+            if !source_app.is_empty() {
+                existing.source_app = source_app;
+            }
+            existing.sanitized |= sanitized;
+            merge_tags(&mut existing.tags, clean_tags);
+            let updated_id = existing.id.clone();
+
+            self.sort_entries();
+            self.enforce_retention();
+            self.save_mut()?;
+            return Ok(self.get_by_id(&updated_id).cloned());
+        }
+
+        let id = self.generate_unique_entry_id()?;
+        let char_count = text.chars().count();
+        let entry = ClipEntry {
+            id: id.clone(),
+            sha256_hex,
+            kind,
+            text,
+            ocr_text: None,
+            image_png_b64: None,
+            image_dims: None,
+            source_app,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            pinned: false,
+            tags: clean_tags,
+            char_count,
+            sanitized,
+        };
+
+        self.entries.push(entry);
+        self.sort_entries();
+        self.enforce_retention();
+        self.save_mut()?;
+        Ok(self.get_by_id(&id).cloned())
+    }
+
+    /// Inserts or deduplicates an image + offline OCR entry into the encrypted vault.
+    pub fn insert_image_ocr(
+        &mut self,
+        png_bytes: &[u8],
+        dims: (u32, u32),
+        ocr_text: String,
+        source_app: String,
+        tags: Vec<String>,
+    ) -> Result<Option<ClipEntry>, VaultError> {
+        if self.config.incognito_paused || png_bytes.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_writable_or_zeroize_entries()?;
+
+        let sha256_hex = sha256_hex_bytes(png_bytes);
+        let now_ms = self.next_monotonic_ms();
+        let clean_tags = normalize_tags(tags);
+
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.sha256_hex == sha256_hex && e.kind == ClipKind::ImageOcr)
+        {
+            existing.updated_at_ms = now_ms;
+            if !source_app.is_empty() {
+                existing.source_app = source_app;
+            }
+            if !ocr_text.is_empty() && existing.text.is_empty() {
+                existing.char_count = ocr_text.chars().count();
+                existing.text = ocr_text.clone();
+                existing.ocr_text = Some(ocr_text);
+            }
+            merge_tags(&mut existing.tags, clean_tags);
+            let updated_id = existing.id.clone();
+
+            self.sort_entries();
+            self.enforce_retention();
+            self.save_mut()?;
+            return Ok(self.get_by_id(&updated_id).cloned());
+        }
+
+        let id = self.generate_unique_entry_id()?;
+        let image_png_b64 = Some(BASE64_STANDARD.encode(png_bytes));
+        let char_count = ocr_text.chars().count();
+        let entry = ClipEntry {
+            id: id.clone(),
+            sha256_hex,
+            kind: ClipKind::ImageOcr,
+            text: ocr_text.clone(),
+            ocr_text: Some(ocr_text),
+            image_png_b64,
+            image_dims: Some(dims),
+            source_app,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            pinned: false,
+            tags: clean_tags,
+            char_count,
+            sanitized: false,
+        };
+
+        self.entries.push(entry);
+        self.sort_entries();
+        self.enforce_retention();
+        self.save_mut()?;
+        Ok(self.get_by_id(&id).cloned())
+    }
+
+    /// Returns all entries ordered `pinned`-first, then `updated_at_ms` descending.
+    pub fn entries(&self) -> &[ClipEntry] {
+        if self.poison_state.load(Ordering::Acquire) != POISON_NONE {
+            return &[];
+        }
+        &self.entries
+    }
+
+    /// Looks up an entry by its unique ID.
+    pub fn get_by_id(&self, id: &str) -> Option<&ClipEntry> {
+        if self.poison_state.load(Ordering::Acquire) != POISON_NONE {
+            return None;
+        }
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Explicitly sets `pinned` on entry `id`, returning `Ok(true)` if the entry existed.
+    pub fn set_pinned(&mut self, id: &str, pinned: bool) -> Result<bool, VaultError> {
+        self.ensure_writable_or_zeroize_entries()?;
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        entry.pinned = pinned;
+        self.sort_entries();
+        self.enforce_retention();
+        self.save_mut()?;
+        Ok(true)
+    }
+
+    /// Toggles `pinned` on entry `id`, returning the new `pinned` state (`Ok(false)` if not found).
+    pub fn toggle_pin(&mut self, id: &str) -> Result<bool, VaultError> {
+        self.ensure_writable_or_zeroize_entries()?;
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        entry.pinned = !entry.pinned;
+        let new_state = entry.pinned;
+        self.sort_entries();
+        self.enforce_retention();
+        self.save_mut()?;
+        Ok(new_state)
+    }
+
+    /// Replaces the tag list on entry `id`, returning `Ok(true)` if the entry existed.
+    pub fn set_tags(&mut self, id: &str, tags: Vec<String>) -> Result<bool, VaultError> {
+        self.ensure_writable_or_zeroize_entries()?;
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        for old_tag in &mut entry.tags {
+            old_tag.zeroize();
+        }
+        entry.tags = normalize_tags(tags);
+        self.save_mut()?;
+        Ok(true)
+    }
+
+    /// Zeroizes and removes entry `id` from the vault, returning `Ok(true)` if deleted.
+    pub fn delete_entry(&mut self, id: &str) -> Result<bool, VaultError> {
+        self.ensure_writable_or_zeroize_entries()?;
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
+            return Ok(false);
+        };
+        let mut removed = self.entries.remove(pos);
+        removed.zeroize_contents();
+        self.save_mut()?;
+        Ok(true)
+    }
+
+    /// Enables or disables Incognito Pause mode and persists `config.json` atomically.
+    pub fn set_incognito(&mut self, paused: bool) -> Result<(), VaultError> {
+        self.config.incognito_paused = paused;
+        self.save_config()
+    }
+
+    /// Returns whether Incognito Pause mode is currently active.
+    pub fn is_incognito(&self) -> bool {
+        self.config.incognito_paused
+    }
+
+    /// Increments `blocked_secrets_count` in `config.json` without touching `vault.aegis`.
+    pub fn record_blocked_secret(&mut self) -> Result<u64, VaultError> {
+        self.config.blocked_secrets_count = self.config.blocked_secrets_count.saturating_add(1);
+        self.save_config()?;
+        Ok(self.config.blocked_secrets_count)
+    }
+
+    /// Returns the active [`VaultConfig`].
+    pub fn config(&self) -> &VaultConfig {
+        &self.config
+    }
+
+    /// Replaces [`VaultConfig`], enforces any lowered `max_unpinned_items`, and saves atomically.
+    pub fn update_config(&mut self, cfg: VaultConfig) -> Result<(), VaultError> {
+        self.config = cfg;
+        self.save_config()?;
+        if self.enforce_retention() {
+            self.save_mut()?;
+        }
+        Ok(())
+    }
+
+    /// Encrypts all entries with a fresh 96-bit CSPRNG nonce and 24-byte AAD header,
+    /// persisting `<data_dir>/vault.aegis` atomically via `sync_all` + `MoveFileExW`.
+    ///
+    /// Refuses to write if the vault is poisoned, if `master_key` is all-zero, or if
+    /// `master.key.dpapi` on disk was rotated or deleted by another process.
+    pub fn save(&self) -> Result<(), VaultError> {
+        self.verify_save_preconditions()?;
+
+        let json_bytes = serde_json::to_vec(&self.entries)
+            .map(Zeroizing::new)
+            .map_err(|e| VaultError::Serialization(format!("failed serializing entries: {e}")))?;
+
+        let saved_at_ms = Utc::now().timestamp_millis();
+        let encrypted =
+            aead_format::seal_vault_payload(&self.master_key, &json_bytes, saved_at_ms)?;
+        fs_atomic::atomic_write_bytes(&self.vault_path(), &encrypted)
+    }
+
+    /// `<10 ms` cryptographic Panic Wipe:
+    /// 1. Generates and DPAPI-wraps the brand-new 256-bit CSPRNG key BEFORE destroying state
+    /// 2. Marks vault poisoned across destructive steps, zeroizes old key & immediately installs
+    ///    the fresh non-zero key, and zeroizes every [`ClipEntry`] buffer in RAM
+    /// 3. Overwrites `master.key.dpapi` with zeros + flushes + deletes `master.key.dpapi`,
+    ///    `vault.aegis`, and any `.tmp` staging files, then writes the new wrapped key and
+    ///    clears the poison state, returning elapsed [`Duration`].
+    pub fn panic_wipe(&mut self) -> Result<Duration, VaultError> {
+        let started = Instant::now();
+
+        let fresh_key = generate_csprng_key()?;
+        let wrapped_and_sha = if self.key_mode == KeyMode::Dpapi {
+            let wrapped = dpapi::dpapi_protect(&fresh_key)?;
+            let sha = sha256_array(&wrapped);
+            Some((wrapped, sha))
+        } else {
+            None
+        };
+
+        // Mark poisoned before any destructive action; only cleared once rotation finishes.
+        self.poison_state
+            .store(POISON_INCOMPLETE_WIPE, Ordering::SeqCst);
+        self.master_key.zeroize();
+        self.master_key = fresh_key;
+
+        for entry in &mut self.entries {
+            entry.zeroize_contents();
+        }
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.last_ts_ms = 0;
+        self.dpapi_key_sha256 = None;
+
+        let key_path = self.key_path();
+        let vault_path = self.vault_path();
+
+        fs_atomic::secure_zero_overwrite_and_delete(&key_path)?;
+        fs_atomic::remove_if_exists(&vault_path)?;
+        fs_atomic::cleanup_tmp_files(&self.data_dir);
+
+        if let Some((wrapped, new_sha)) = wrapped_and_sha {
+            fs_atomic::atomic_write_bytes_fast(&key_path, &wrapped)?;
+            self.dpapi_key_sha256 = Some(new_sha);
+        }
+
+        self.poison_state.store(POISON_NONE, Ordering::SeqCst);
+        Ok(started.elapsed())
+    }
+
+    fn load_initialized(
+        data_dir: &Path,
+        key_mode: KeyMode,
+        master_key: Zeroizing<[u8; 32]>,
+        dpapi_key_sha256: Option<[u8; 32]>,
+    ) -> Result<Self, VaultError> {
+        if master_key.iter().all(|&b| b == 0) {
+            return Err(VaultError::Crypto(
+                "master key must never be all zeros".to_string(),
+            ));
+        }
+
+        let config_path = data_dir.join(CONFIG_FILENAME);
+        let config = if config_path.exists() {
+            let raw_cfg = fs::read(&config_path)
+                .map_err(|e| VaultError::Io(format!("failed reading config.json: {e}")))?;
+            serde_json::from_slice::<VaultConfig>(&raw_cfg)
+                .map_err(|e| VaultError::Serialization(format!("invalid config.json: {e}")))?
+        } else {
+            VaultConfig::default()
+        };
+
+        let vault_path = data_dir.join(VAULT_FILENAME);
+        let entries = if vault_path.exists() {
+            let blob = fs::read(&vault_path)
+                .map_err(|e| VaultError::Io(format!("failed reading vault.aegis: {e}")))?;
+            let plaintext = aead_format::open_vault_payload(&master_key, &blob)?;
+            serde_json::from_slice::<Vec<ClipEntry>>(&plaintext).map_err(|e| {
+                VaultError::Serialization(format!("failed deserializing vault entries: {e}"))
+            })?
+        } else {
+            Vec::new()
+        };
+
+        let last_ts_ms = entries
+            .iter()
+            .map(|e| e.updated_at_ms.max(e.created_at_ms))
+            .max()
+            .unwrap_or(0);
+
+        let mut vault = Self {
+            data_dir: data_dir.to_path_buf(),
+            key_mode,
+            master_key,
+            dpapi_key_sha256,
+            poison_state: AtomicU8::new(POISON_NONE),
+            entries,
+            config,
+            last_ts_ms,
+        };
+        vault.sort_entries();
+        Ok(vault)
+    }
+
+    fn verify_save_preconditions(&self) -> Result<(), VaultError> {
+        match self.poison_state.load(Ordering::Acquire) {
+            POISON_INCOMPLETE_WIPE => {
+                return Err(VaultError::Crypto(
+                    "vault is poisoned after an incomplete panic wipe; refusing to save"
+                        .to_string(),
+                ));
+            }
+            POISON_EXTERNAL_KEY_ROTATION => {
+                return Err(VaultError::IntegrityTampered(
+                    "master.key.dpapi rotated by another ClipAegis process; refusing stale save"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+
+        if self.master_key.iter().all(|&b| b == 0) {
+            return Err(VaultError::Crypto(
+                "refusing to encrypt vault with an all-zero master key".to_string(),
+            ));
+        }
+
+        if self.key_mode == KeyMode::Dpapi {
+            let Some(expected_sha) = self.dpapi_key_sha256 else {
+                self.poison_state
+                    .store(POISON_EXTERNAL_KEY_ROTATION, Ordering::SeqCst);
+                return Err(VaultError::IntegrityTampered(
+                    "master.key.dpapi SHA-256 anchor missing; refusing stale save".to_string(),
+                ));
+            };
+            let disk_wrapped = match fs::read(self.key_path()) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.poison_state
+                        .store(POISON_EXTERNAL_KEY_ROTATION, Ordering::SeqCst);
+                    return Err(VaultError::IntegrityTampered(
+                        "master.key.dpapi deleted by another process; refusing stale save"
+                            .to_string(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(VaultError::Io(format!(
+                        "failed reading master.key.dpapi before save: {e}"
+                    )));
+                }
+            };
+            if sha256_array(&disk_wrapped) != expected_sha {
+                self.poison_state
+                    .store(POISON_EXTERNAL_KEY_ROTATION, Ordering::SeqCst);
+                return Err(VaultError::IntegrityTampered(
+                    "master.key.dpapi rotated by another ClipAegis process; refusing stale save"
+                        .to_string(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn zeroize_entries_in_place(&mut self) {
+        for entry in &mut self.entries {
+            entry.zeroize_contents();
+        }
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    fn ensure_writable_or_zeroize_entries(&mut self) -> Result<(), VaultError> {
+        if let Err(err) = self.verify_save_preconditions() {
+            if self.poison_state.load(Ordering::Acquire) != POISON_NONE {
+                self.zeroize_entries_in_place();
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn save_mut(&mut self) -> Result<(), VaultError> {
+        let res = self.save();
+        if self.poison_state.load(Ordering::Acquire) != POISON_NONE {
+            self.zeroize_entries_in_place();
+        }
+        res
+    }
+
+    fn vault_path(&self) -> PathBuf {
+        self.data_dir.join(VAULT_FILENAME)
+    }
+
+    fn key_path(&self) -> PathBuf {
+        self.data_dir.join(MASTER_KEY_FILENAME)
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.data_dir.join(CONFIG_FILENAME)
+    }
+
+    fn save_config(&self) -> Result<(), VaultError> {
+        let bytes = serde_json::to_vec_pretty(&self.config)
+            .map_err(|e| VaultError::Serialization(format!("failed serializing config: {e}")))?;
+        fs_atomic::atomic_write_bytes(&self.config_path(), &bytes)
+    }
+
+    fn next_monotonic_ms(&mut self) -> i64 {
+        let raw = Utc::now().timestamp_millis();
+        let max_existing = self
+            .entries
+            .iter()
+            .map(|e| e.updated_at_ms.max(e.created_at_ms))
+            .max()
+            .unwrap_or(0)
+            .max(self.last_ts_ms);
+        let next = if raw > max_existing {
+            raw
+        } else {
+            max_existing.saturating_add(1)
+        };
+        self.last_ts_ms = next;
+        next
+    }
+
+    fn sort_entries(&mut self) {
+        self.entries.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    /// Evicts oldest unpinned entries exceeding `config.max_unpinned_items`.
+    /// Never evicts `pinned` entries. Assumes `self.entries` is already sorted.
+    fn enforce_retention(&mut self) -> bool {
+        let pinned_count = self.entries.iter().take_while(|e| e.pinned).count();
+        let allowed_total = pinned_count.saturating_add(self.config.max_unpinned_items);
+        if self.entries.len() > allowed_total {
+            for evicted in &mut self.entries[allowed_total..] {
+                evicted.zeroize_contents();
+            }
+            self.entries.truncate(allowed_total);
+            return true;
+        }
+        false
+    }
+
+    fn generate_unique_entry_id(&self) -> Result<String, VaultError> {
+        for _ in 0..8 {
+            let mut rnd = [0u8; 8];
+            getrandom::fill(&mut rnd)
+                .map_err(|e| VaultError::Crypto(format!("CSPRNG ID generation failed: {e}")))?;
+            let candidate = hex::encode(rnd);
+            if !self.entries.iter().any(|e| e.id == candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(VaultError::Crypto(
+            "failed generating unique entry ID".to_string(),
+        ))
+    }
+}
+
+fn resolve_portable_data_dir_with(
+    env_override: Option<&OsStr>,
+    exe_path: Option<&Path>,
+) -> PathBuf {
+    if let Some(raw) = env_override.filter(|v| !v.to_string_lossy().trim().is_empty()) {
+        return PathBuf::from(raw);
+    }
+    if let Some(parent) = exe_path.and_then(Path::parent) {
+        return parent.join("data");
+    }
+    env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("data")
+}
+
+fn generate_csprng_key() -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::fill(key.as_mut_slice())
+        .map_err(|e| VaultError::Crypto(format!("CSPRNG master key generation failed: {e}")))?;
+    if key.iter().all(|&b| b == 0) {
+        return Err(VaultError::Crypto(
+            "CSPRNG returned degenerate all-zero key".to_string(),
+        ));
+    }
+    Ok(key)
+}
+
+fn generate_and_persist_dpapi_key(
+    key_path: &Path,
+) -> Result<(Zeroizing<[u8; 32]>, [u8; 32]), VaultError> {
+    let fresh_key = generate_csprng_key()?;
+    let wrapped = dpapi::dpapi_protect(&fresh_key)?;
+    let sha = sha256_array(&wrapped);
+    fs_atomic::atomic_write_bytes(key_path, &wrapped)?;
+    Ok((fresh_key, sha))
+}
+
+fn sha256_array(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    hex::encode(sha256_array(data))
+}
+
+fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(tags.len());
+    for tag in tags {
+        let trimmed = tag.trim();
+        if !trimmed.is_empty() {
+            let owned = trimmed.to_string();
+            if !out.contains(&owned) {
+                out.push(owned);
+            }
+        }
+    }
+    out
+}
+
+fn merge_tags(existing: &mut Vec<String>, incoming: Vec<String>) {
+    for tag in incoming {
+        if !existing.contains(&tag) {
+            existing.push(tag);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+    use std::fs::{self, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+
+    use super::{
+        resolve_portable_data_dir_with, ClipKind, Vault, VaultConfig, VaultError, VAULT_HEADER_LEN,
+        VAULT_NONCE_LEN, VAULT_TAG_LEN,
+    };
+
+    #[test]
+    fn test_clip_kind_hints_and_display() {
+        assert_eq!(ClipKind::from_hint("code"), ClipKind::Code);
+        assert_eq!(ClipKind::from_hint("CODE"), ClipKind::Code);
+        assert_eq!(ClipKind::from_hint("link"), ClipKind::Link);
+        assert_eq!(ClipKind::from_hint("image"), ClipKind::ImageOcr);
+        assert_eq!(ClipKind::from_hint("image_ocr"), ClipKind::ImageOcr);
+        assert_eq!(ClipKind::from_hint("unknown"), ClipKind::Text);
+        assert_eq!(ClipKind::Text.as_str(), "text");
+        assert_eq!(ClipKind::Code.as_str(), "code");
+        assert_eq!(ClipKind::Link.as_str(), "link");
+        assert_eq!(ClipKind::ImageOcr.as_str(), "image_ocr");
+    }
+
+    #[test]
+    fn test_dpapi_and_aead_self_tests() {
+        Vault::dpapi_self_test().expect("DPAPI self-test should succeed");
+        Vault::aead_self_test().expect("AEAD self-test should succeed");
+    }
+
+    #[test]
+    fn test_dpapi_roundtrip_persistence_and_image_ocr() {
+        let dir = tempdir().expect("tempdir");
+        let png_sample = b"\x89PNG\r\n\x1a\nsynthetic-test-png-payload";
+
+        let text_id;
+        let img_id;
+        {
+            let mut vault = Vault::open(dir.path()).expect("open DPAPI vault");
+            let entry = vault
+                .insert_text(
+                    "fn main() { println!(\"hello\"); }".to_string(),
+                    ClipKind::Code,
+                    "Code.exe".to_string(),
+                    vec!["rust".to_string(), "snippet".to_string()],
+                    false,
+                )
+                .expect("insert text")
+                .expect("entry created");
+            text_id = entry.id.clone();
+
+            let img = vault
+                .insert_image_ocr(
+                    png_sample,
+                    (640, 360),
+                    "Extracted OCR: إعدادات الأمان".to_string(),
+                    "SnippingTool.exe".to_string(),
+                    vec!["ocr".to_string()],
+                )
+                .expect("insert image ocr")
+                .expect("image entry created");
+            img_id = img.id.clone();
+            assert_eq!(img.kind, ClipKind::ImageOcr);
+            assert_eq!(img.image_dims, Some((640, 360)));
+            assert!(img.image_png_b64.is_some());
+        }
+
+        // Verify vault ciphertext on disk never contains raw plaintext.
+        let raw_vault = fs::read(dir.path().join("vault.aegis")).expect("read vault.aegis");
+        assert_eq!(&raw_vault[0..8], b"CAEGIS01");
+        let has_plaintext = raw_vault
+            .windows(b"println!".len())
+            .any(|w| w == b"println!");
+        assert!(!has_plaintext);
+
+        // Reopen via DPAPI unwrap and verify entries round-trip intact.
+        let reopened = Vault::open(dir.path()).expect("reopen DPAPI vault");
+        assert_eq!(reopened.entries().len(), 2);
+        let loaded_text = reopened.get_by_id(&text_id).expect("find text entry");
+        assert_eq!(loaded_text.kind, ClipKind::Code);
+        assert_eq!(loaded_text.source_app, "Code.exe");
+
+        let loaded_img = reopened.get_by_id(&img_id).expect("find image entry");
+        assert_eq!(
+            loaded_img.ocr_text.as_deref(),
+            Some("Extracted OCR: إعدادات الأمان")
+        );
+    }
+
+    #[test]
+    fn test_1bit_tamper_across_header_nonce_ciphertext_and_tag() {
+        let dir = tempdir().expect("tempdir");
+        let raw_key = [0x42u8; 32];
+        {
+            let mut vault = Vault::open_with_raw_key(dir.path(), raw_key).expect("open raw vault");
+            vault
+                .insert_text(
+                    "Confidential architecture note".to_string(),
+                    ClipKind::Text,
+                    "notepad.exe".to_string(),
+                    vec!["security".to_string()],
+                    true,
+                )
+                .expect("insert");
+        }
+
+        let vault_file = dir.path().join("vault.aegis");
+        let original = fs::read(&vault_file).expect("read sealed vault");
+        let total_len = original.len();
+        assert!(total_len > VAULT_HEADER_LEN + VAULT_NONCE_LEN + VAULT_TAG_LEN);
+
+        let nonce_start = VAULT_HEADER_LEN;
+        let ciphertext_start = VAULT_HEADER_LEN + VAULT_NONCE_LEN;
+        let tag_start = total_len - VAULT_TAG_LEN;
+
+        // Flip 1 bit in EVERY single byte across the entire file:
+        // - Bytes 0..24: magic, version, flags, saved_at_ms (bound via AEAD AAD)
+        // - Bytes 24..36: 96-bit nonce
+        // - Bytes 36..tag_start: AES-256-GCM ciphertext
+        // - Bytes tag_start..total_len: 128-bit authentication tag
+        for byte_idx in 0..total_len {
+            for bit in [0u8, 3u8, 7u8] {
+                let mut mutated = original.clone();
+                mutated[byte_idx] ^= 1u8 << bit;
+                fs::write(&vault_file, &mutated).expect("write mutated");
+
+                let region = if byte_idx < nonce_start {
+                    "header(AAD)"
+                } else if byte_idx < ciphertext_start {
+                    "nonce"
+                } else if byte_idx < tag_start {
+                    "ciphertext"
+                } else {
+                    "tag"
+                };
+
+                let res = Vault::open_with_raw_key(dir.path(), raw_key);
+                assert!(
+                    matches!(res, Err(VaultError::IntegrityTampered(_))),
+                    "1-bit flip at byte {byte_idx} bit {bit} ({region}) not rejected"
+                );
+            }
+        }
+
+        // Truncated container must also fail with IntegrityTampered.
+        fs::write(&vault_file, &original[0..20]).expect("write truncated");
+        assert!(matches!(
+            Vault::open_with_raw_key(dir.path(), raw_key),
+            Err(VaultError::IntegrityTampered(_))
+        ));
+
+        // Restoring original bytes succeeds cleanly.
+        fs::write(&vault_file, &original).expect("restore valid");
+        let valid = Vault::open_with_raw_key(dir.path(), raw_key).expect("open valid");
+        assert_eq!(valid.entries().len(), 1);
+    }
+
+    #[test]
+    fn test_100_saves_nonce_uniqueness() {
+        let dir = tempdir().expect("tempdir");
+        let mut vault =
+            Vault::open_with_raw_key(dir.path(), [0x7Au8; 32]).expect("open raw-key vault");
+        vault
+            .insert_text(
+                "nonce uniqueness payload".to_string(),
+                ClipKind::Text,
+                "WindowsTerminal.exe".to_string(),
+                Vec::new(),
+                false,
+            )
+            .expect("initial insert");
+
+        let vault_file = dir.path().join("vault.aegis");
+        let mut seen_nonces: HashSet<[u8; VAULT_NONCE_LEN]> = HashSet::with_capacity(100);
+
+        for _ in 0..100 {
+            vault.save().expect("vault save");
+            let bytes = fs::read(&vault_file).expect("read vault.aegis");
+            let mut nonce = [0u8; VAULT_NONCE_LEN];
+            nonce.copy_from_slice(&bytes[VAULT_HEADER_LEN..(VAULT_HEADER_LEN + VAULT_NONCE_LEN)]);
+            assert!(
+                seen_nonces.insert(nonce),
+                "duplicate 96-bit nonce observed across 100 saves"
+            );
+        }
+
+        assert_eq!(seen_nonces.len(), 100);
+    }
+
+    #[test]
+    fn test_dedup_tag_merge_and_retention_with_pinned_protection() {
+        let dir = tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x33u8; 32]).expect("open");
+
+        let cfg = VaultConfig {
+            max_unpinned_items: 3,
+            ..VaultConfig::default()
+        };
+        vault.update_config(cfg).expect("update config");
+
+        // Insert 4 items and pin all 4 of them.
+        let mut pinned_ids = Vec::new();
+        for idx in 0..4 {
+            let entry = vault
+                .insert_text(
+                    format!("Pinned item #{idx}"),
+                    ClipKind::Text,
+                    "Code.exe".to_string(),
+                    vec!["important".to_string()],
+                    false,
+                )
+                .expect("insert pinned candidate")
+                .expect("some entry");
+            assert!(vault.toggle_pin(&entry.id).expect("pin toggle"));
+            pinned_ids.push(entry.id);
+        }
+
+        // Insert 5 unpinned items; max_unpinned_items = 3 so only newest 3 unpinned survive,
+        // while ALL 4 pinned items must remain protected.
+        for idx in 0..5 {
+            vault
+                .insert_text(
+                    format!("Unpinned item #{idx}"),
+                    ClipKind::Text,
+                    "WindowsTerminal.exe".to_string(),
+                    vec![format!("u{idx}")],
+                    false,
+                )
+                .expect("insert unpinned")
+                .expect("some entry");
+        }
+
+        assert_eq!(vault.entries().len(), 7);
+        for pid in &pinned_ids {
+            let entry = vault.get_by_id(pid).expect("pinned entry must never evict");
+            assert!(entry.pinned);
+        }
+        assert!(vault.entries()[0..4].iter().all(|e| e.pinned));
+        assert_eq!(vault.entries()[4].text, "Unpinned item #4");
+        assert_eq!(vault.entries()[5].text, "Unpinned item #3");
+        assert_eq!(vault.entries()[6].text, "Unpinned item #2");
+
+        // Re-insert "Pinned item #0" with an extra tag: must deduplicate, merge tags,
+        // preserve `pinned == true`, and move to the top of pinned items!
+        let deduped = vault
+            .insert_text(
+                "Pinned item #0".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                vec!["merged_tag".to_string()],
+                true,
+            )
+            .expect("reinsert duplicate")
+            .expect("deduped entry");
+        assert!(deduped.pinned);
+        assert!(deduped.tags.contains(&"important".to_string()));
+        assert!(deduped.tags.contains(&"merged_tag".to_string()));
+        assert_eq!(vault.entries()[0].id, deduped.id);
+
+        assert!(vault
+            .set_tags(&deduped.id, vec!["replaced".to_string()])
+            .expect("set_tags"));
+        assert_eq!(
+            vault.get_by_id(&deduped.id).expect("exists").tags,
+            vec!["replaced".to_string()]
+        );
+        assert!(vault.set_pinned(&deduped.id, false).expect("set_pinned"));
+        assert!(vault.delete_entry(&deduped.id).expect("delete_entry"));
+        assert!(vault.get_by_id(&deduped.id).is_none());
+    }
+
+    #[test]
+    fn test_incognito_pause_and_blocked_secret_counter() {
+        let dir = tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x55u8; 32]).expect("open");
+
+        assert!(!vault.is_incognito());
+        assert_eq!(
+            vault
+                .insert_text(
+                    "   \t\n  ".to_string(),
+                    ClipKind::Text,
+                    "app.exe".to_string(),
+                    Vec::new(),
+                    false,
+                )
+                .expect("whitespace ignore"),
+            None
+        );
+
+        vault.set_incognito(true).expect("enable incognito");
+        assert!(vault.is_incognito());
+
+        let res = vault
+            .insert_text(
+                "should not record during incognito".to_string(),
+                ClipKind::Text,
+                "browser.exe".to_string(),
+                Vec::new(),
+                false,
+            )
+            .expect("incognito insert");
+        assert_eq!(res, None);
+        assert!(vault.entries().is_empty());
+        assert!(!dir.path().join("vault.aegis").exists());
+
+        let c1 = vault.record_blocked_secret().expect("record secret 1");
+        let c2 = vault.record_blocked_secret().expect("record secret 2");
+        assert_eq!(c1, 1);
+        assert_eq!(c2, 2);
+        assert!(!dir.path().join("vault.aegis").exists());
+    }
+
+    #[test]
+    fn test_panic_wipe_under_10ms_and_cryptographic_erasure() {
+        let dir = tempdir().expect("tempdir");
+        let mut vault = Vault::open(dir.path()).expect("open DPAPI vault");
+        vault
+            .insert_text(
+                "sensitive clip prior to panic wipe".to_string(),
+                ClipKind::Text,
+                "WindowsTerminal.exe".to_string(),
+                vec!["ephemeral".to_string()],
+                false,
+            )
+            .expect("insert");
+
+        // Create dummy staging `.tmp` files to verify cleanup during panic wipe.
+        let stray_tmp = dir.path().join("vault.aegis.tmp");
+        let orphan_tmp = dir.path().join("orphan.tmp");
+        fs::write(&stray_tmp, b"partial").expect("write stray tmp");
+        fs::write(&orphan_tmp, b"orphan").expect("write orphan tmp");
+
+        let pre_wipe_key_blob = fs::read(dir.path().join("master.key.dpapi")).expect("read key");
+        let pre_wipe_vault_blob = fs::read(dir.path().join("vault.aegis")).expect("read vault");
+
+        // Warm disk/DPAPI caches already initialized above; measure Panic Wipe latency.
+        let elapsed = vault.panic_wipe().expect("panic wipe");
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "panic_wipe took {elapsed:?}, exceeding <10 ms SLA"
+        );
+        assert!(vault.entries().is_empty());
+        assert!(!dir.path().join("vault.aegis").exists());
+        assert!(!stray_tmp.exists());
+        assert!(!orphan_tmp.exists());
+
+        let post_wipe_key_blob =
+            fs::read(dir.path().join("master.key.dpapi")).expect("new DPAPI key exists");
+        assert_ne!(pre_wipe_key_blob, post_wipe_key_blob);
+
+        // Reopening post-wipe vault succeeds and has 0 entries.
+        let reopened = Vault::open(dir.path()).expect("reopen wiped vault");
+        assert!(reopened.entries().is_empty());
+
+        // Restoring the captured pre-wipe `vault.aegis` ciphertext MUST fail decryption
+        // because the previous 256-bit master key was cryptographically destroyed!
+        fs::write(dir.path().join("vault.aegis"), &pre_wipe_vault_blob)
+            .expect("write old ciphertext");
+        assert!(matches!(
+            Vault::open(dir.path()),
+            Err(VaultError::IntegrityTampered(_))
+        ));
+    }
+
+    #[test]
+    fn test_portable_data_dir_resolution() {
+        let custom = resolve_portable_data_dir_with(
+            Some(OsStr::new("D:\\PortableApps\\ClipAegisData")),
+            Some(Path::new("C:\\Apps\\clipaegis.exe")),
+        );
+        assert_eq!(custom, Path::new("D:\\PortableApps\\ClipAegisData"));
+
+        let adjacent = resolve_portable_data_dir_with(
+            None,
+            Some(Path::new("D:\\Tools\\ClipAegis\\clipaegis.exe")),
+        );
+        assert_eq!(adjacent, Path::new("D:\\Tools\\ClipAegis\\data"));
+    }
+
+    #[test]
+    fn test_p1_3_zero_key_and_poisoned_vault_refuse_save() {
+        let dir = tempdir().expect("tempdir");
+        assert!(matches!(
+            Vault::open_with_raw_key(dir.path(), [0u8; 32]),
+            Err(VaultError::Crypto(_))
+        ));
+
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x91u8; 32]).expect("open");
+        vault.poison_state.store(
+            super::POISON_INCOMPLETE_WIPE,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+
+        assert!(vault.entries().is_empty());
+        assert!(matches!(vault.save(), Err(VaultError::Crypto(_))));
+        assert!(matches!(
+            vault.insert_text(
+                "must not write while poisoned".to_string(),
+                ClipKind::Text,
+                "app.exe".to_string(),
+                Vec::new(),
+                false,
+            ),
+            Err(VaultError::Crypto(_))
+        ));
+        assert!(!dir.path().join("vault.aegis").exists());
+    }
+
+    #[test]
+    fn test_p1_4a_stale_key_save_refused_after_concurrent_wipe() {
+        let dir = tempdir().expect("tempdir");
+        let mut stale_gui_vault = Vault::open(dir.path()).expect("open instance A");
+        stale_gui_vault
+            .insert_text(
+                "pre-wipe clip held in stale process RAM".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                Vec::new(),
+                false,
+            )
+            .expect("insert in A");
+
+        // Second process rotates `master.key.dpapi` and wipes `vault.aegis`.
+        let mut cli_wipe_vault = Vault::open(dir.path()).expect("open instance B");
+        cli_wipe_vault.panic_wipe().expect("concurrent panic wipe");
+        assert!(!dir.path().join("vault.aegis").exists());
+
+        // Stale process MUST refuse `save()` and `insert_text()`, zeroizing entries without writing!
+        assert!(matches!(
+            stale_gui_vault.save(),
+            Err(VaultError::IntegrityTampered(_))
+        ));
+        assert!(stale_gui_vault.entries().is_empty());
+        assert!(!dir.path().join("vault.aegis").exists());
+
+        assert!(matches!(
+            stale_gui_vault.insert_text(
+                "post-wipe stale capture".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                Vec::new(),
+                false,
+            ),
+            Err(VaultError::IntegrityTampered(_))
+        ));
+        assert!(!dir.path().join("vault.aegis").exists());
+    }
+
+    #[test]
+    fn test_p2_4_open_regenerates_corrupt_key_only_when_vault_absent() {
+        // Case 1: Empty `master.key.dpapi` and NO `vault.aegis` -> self-heals with fresh key.
+        let dir_empty = tempdir().expect("tempdir");
+        fs::write(dir_empty.path().join("master.key.dpapi"), b"").expect("write 0-byte key");
+        let mut recovered1 = Vault::open(dir_empty.path()).expect("regenerate from 0-byte key");
+        recovered1
+            .insert_text(
+                "recovered 1".to_string(),
+                ClipKind::Text,
+                "app.exe".to_string(),
+                Vec::new(),
+                false,
+            )
+            .expect("insert after regenerate");
+
+        // Case 2: Garbage `master.key.dpapi` and NO `vault.aegis` -> self-heals with fresh key.
+        let dir_corrupt = tempdir().expect("tempdir");
+        fs::write(
+            dir_corrupt.path().join("master.key.dpapi"),
+            b"corrupt-interrupted-dpapi-bytes",
+        )
+        .expect("write corrupt key");
+        let recovered2 = Vault::open(dir_corrupt.path()).expect("regenerate from corrupt key");
+        assert!(recovered2.entries().is_empty());
+
+        // Case 3: Corrupt/empty `master.key.dpapi` WHEN `vault.aegis` EXISTS -> hard error!
+        fs::write(dir_empty.path().join("master.key.dpapi"), b"corrupted").expect("corrupt key");
+        assert!(matches!(
+            Vault::open(dir_empty.path()),
+            Err(VaultError::Dpapi(_))
+        ));
+    }
+
+    #[test]
+    fn test_p2_5_force_reset_recovers_unopenable_vault_keeping_config() {
+        let dir = tempdir().expect("tempdir");
+        {
+            let mut vault = Vault::open(dir.path()).expect("open");
+            let cfg = VaultConfig {
+                language_ar: true,
+                blocked_secrets_count: 9,
+                ..VaultConfig::default()
+            };
+            vault.update_config(cfg).expect("save config");
+            vault
+                .insert_text(
+                    "old account clip".to_string(),
+                    ClipKind::Text,
+                    "Code.exe".to_string(),
+                    Vec::new(),
+                    false,
+                )
+                .expect("insert");
+        }
+
+        // Simulate unopenable DPAPI key (e.g. migrated to a different Windows account/PC).
+        fs::write(
+            dir.path().join("master.key.dpapi"),
+            b"unreadable-foreign-dpapi-blob",
+        )
+        .expect("corrupt dpapi blob");
+        fs::write(dir.path().join("stray.tmp"), b"temp").expect("write stray tmp");
+        assert!(Vault::open(dir.path()).is_err());
+
+        Vault::force_reset(dir.path()).expect("force_reset");
+        assert!(!dir.path().join("master.key.dpapi").exists());
+        assert!(!dir.path().join("vault.aegis").exists());
+        assert!(!dir.path().join("stray.tmp").exists());
+        assert!(dir.path().join("config.json").exists());
+
+        let reopened = Vault::open(dir.path()).expect("open after force_reset");
+        assert!(reopened.entries().is_empty());
+        assert!(reopened.config().language_ar);
+        assert_eq!(reopened.config().blocked_secrets_count, 9);
+    }
+
+    #[test]
+    fn test_r2_4_transient_key_read_io_error_does_not_poison_or_zeroize() {
+        let dir = tempdir().expect("tempdir");
+        let mut vault = Vault::open(dir.path()).expect("open DPAPI vault");
+        vault
+            .insert_text(
+                "important clip preserved across transient AV lock".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                Vec::new(),
+                false,
+            )
+            .expect("initial insert");
+        assert_eq!(vault.entries().len(), 1);
+
+        // Hold an exclusive (`share_mode(0)`) handle on `master.key.dpapi` to simulate a
+        // transient antivirus / indexer sharing violation (`ERROR_SHARING_VIOLATION`, not NotFound).
+        let key_file = dir.path().join("master.key.dpapi");
+        let exclusive_lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&key_file)
+            .expect("open exclusive lock on key file");
+
+        assert!(matches!(vault.save(), Err(VaultError::Io(_))));
+        assert!(matches!(
+            vault.insert_text(
+                "blocked only transiently".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                Vec::new(),
+                false,
+            ),
+            Err(VaultError::Io(_))
+        ));
+        // Vault MUST NOT be poisoned or zeroized on transient I/O errors!
+        assert_eq!(vault.entries().len(), 1);
+
+        drop(exclusive_lock);
+
+        // Subsequent save and insert recover cleanly once the transient lock releases.
+        vault.save().expect("save succeeds after lock release");
+        vault
+            .insert_text(
+                "second clip after transient lock cleared".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                Vec::new(),
+                false,
+            )
+            .expect("insert succeeds after lock release");
+        assert_eq!(vault.entries().len(), 2);
+    }
+}

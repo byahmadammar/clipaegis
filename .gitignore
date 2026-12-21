@@ -1,0 +1,8 @@
+target/
+data/
+release_publish_v100/
+sandbox_staging/
+sandbox_results/
+*.aegis
+*.dpapi
+*.tmp

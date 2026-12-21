@@ -1,0 +1,288 @@
+mod app;
+mod demo;
+mod i18n;
+mod icons;
+mod theme;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use clipaegis_crypto::Vault;
+
+use crate::app::{CaptureResultSlot, ClipAegisApp};
+use crate::demo::{populate_demo_vault, DemoCaptureController, DEMO_SCENES};
+
+/// Launches the live ClipAegis desktop vault GUI (or compact `Alt+V` HUD when `popup_mode = true`).
+pub fn run_gui(data_dir: PathBuf, popup_mode: bool) -> Result<(), String> {
+    let _instance_lock = match clipaegis_win::try_acquire_instance_lock(&data_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            let msg = "ClipAegis is already running for this vault directory.\n\nUse Alt+V to focus the active window.";
+            clipaegis_win::show_error_dialog("ClipAegis Already Running", msg);
+            return Err("ClipAegis is already running for this vault directory.".to_owned());
+        }
+        Err(e) => {
+            let safe_err = clipaegis_guard::sanitize_and_redact(&format!(
+                "Failed to acquire ClipAegis vault lock: {e}"
+            ));
+            clipaegis_win::show_error_dialog("ClipAegis Startup Error", &safe_err);
+            return Err(safe_err);
+        }
+    };
+
+    let vault = match Vault::open(&data_dir) {
+        Ok(v) => v,
+        Err(e) => {
+            let safe_err =
+                clipaegis_guard::sanitize_and_redact(&format!("Failed to open vault: {e}"));
+            let dialog_msg = format!(
+                "{safe_err}\n\nIf this vault was created under another Windows account or PC, run `clipaegis wipe --confirm` to reset it."
+            );
+            clipaegis_win::show_error_dialog("ClipAegis Vault Error", &dialog_msg);
+            return Err(safe_err);
+        }
+    };
+
+    let (width, height, title) = if popup_mode {
+        (920.0, 680.0, "ClipAegis v1.0.0 — Quick-Paste Vault HUD")
+    } else {
+        (1360.0, 840.0, "ClipAegis v1.0.0 — Zero-Cloud DPAPI Vault")
+    };
+    let options = theme::make_native_options(title, width, height, popup_mode);
+
+    eframe::run_native(
+        "ClipAegis",
+        options,
+        Box::new(move |cc| Ok(Box::new(ClipAegisApp::new_live(cc, vault, popup_mode)))),
+    )
+    .map_err(|e| {
+        let safe_err = clipaegis_guard::sanitize_and_redact(&format!("GUI runtime error: {e}"));
+        clipaegis_win::show_error_dialog("ClipAegis Startup Error", &safe_err);
+        safe_err
+    })
+}
+
+/// Captures 5 deterministic showcase screenshots (`01-vault-overview-en.png` .. `05-quick-popup-incognito.png`)
+/// inside an isolated temporary vault without registering global hotkeys or OS clipboard listeners.
+pub fn capture_demo_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| {
+        format!(
+            "Failed to create output directory {}: {e}",
+            out_dir.display()
+        )
+    })?;
+
+    let temp_dir = tempfile::tempdir()
+        .map_err(|e| format!("Failed to create isolated temp demo vault dir: {e}"))?;
+    let demo_key = [0x42u8; 32];
+    let mut vault = Vault::open_with_raw_key(temp_dir.path(), demo_key)
+        .map_err(|e| format!("Failed to initialize isolated demo vault: {e}"))?;
+
+    let ids = populate_demo_vault(&mut vault)?;
+    let controller = DemoCaptureController::new(out_dir.to_path_buf(), ids);
+    let result_slot = Arc::new(Mutex::new(CaptureResultSlot::default()));
+    let slot_for_app = Arc::clone(&result_slot);
+
+    let options = theme::make_native_options(
+        "ClipAegis v1.0.0 — Zero-Cloud DPAPI Vault",
+        1360.0,
+        840.0,
+        false,
+    );
+
+    eframe::run_native(
+        "ClipAegis Demo Capture",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(ClipAegisApp::new_demo_capture(
+                cc,
+                vault,
+                controller,
+                slot_for_app,
+            )))
+        }),
+    )
+    .map_err(|e| format!("Screenshot capture window failed: {e}"))?;
+
+    let guard = result_slot
+        .lock()
+        .map_err(|_| "Failed to lock screenshot capture result".to_owned())?;
+    if let Some(err) = &guard.error {
+        return Err(err.clone());
+    }
+    if guard.paths.len() != DEMO_SCENES.len() {
+        return Err(format!(
+            "Expected {} screenshots, captured {}",
+            DEMO_SCENES.len(),
+            guard.paths.len()
+        ));
+    }
+
+    Ok(guard.paths.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipaegis_guard::{clean_tracking_urls, sanitize_and_redact, search_score};
+
+    #[test]
+    fn procedural_ocr_png_decodes_cleanly() {
+        let png_bytes = demo::generate_demo_ocr_png().expect("procedural PNG generation");
+        let img = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            .expect("decode procedural PNG");
+        assert_eq!(img.width(), 640);
+        assert_eq!(img.height(), 360);
+    }
+
+    #[test]
+    fn app_icon_dimensions_and_rgba_len() {
+        let icon = theme::build_app_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn bidi_layout_job_isolates_arabic_and_ascii_runs() {
+        let sample = "إعدادات الأمان AES-256-GCM و 14 حجب";
+        let job = i18n::bidi_layout_job(
+            sample,
+            egui::FontId::proportional(14.0),
+            theme::TEXT_PRIMARY,
+            400.0,
+            true,
+        );
+        assert_eq!(job.text, sample);
+        assert!(
+            job.sections.len() >= 3,
+            "mixed Arabic/ASCII text must split into isolated unmerged sections"
+        );
+    }
+
+    #[test]
+    fn arabic_paragraph_prewraps_logically_without_splitting_punctuation() {
+        let sentence = "إعدادات الأمان: مراجعة مفاتيح التشفير المحلية قبل النشر، وتفعيل المسح التلقائي للحافظة بعد اكتشاف الأسرار الحساسة لحماية بيئة العمل.";
+        let job = i18n::bidi_layout_job(
+            sentence,
+            egui::FontId::proportional(13.0),
+            theme::TEXT_PRIMARY,
+            420.0,
+            true,
+        );
+        let lines: Vec<&str> = job.text.split('\n').collect();
+        assert!(
+            lines.len() >= 2,
+            "long Arabic paragraph must pre-wrap into logical lines"
+        );
+        assert!(
+            lines[0].starts_with("إعدادات الأمان:"),
+            "first logical line must begin with the sentence start and intact colon"
+        );
+        assert!(
+            lines.last().is_some_and(|l| l.ends_with("العمل.")),
+            "last logical line must end with the sentence end and intact period"
+        );
+        // Each logical line is one pure-Arabic section, plus one newline section between lines.
+        assert_eq!(job.sections.len(), lines.len() * 2 - 1);
+    }
+
+    #[test]
+    fn demo_vault_supports_normalized_arabic_search_and_redaction() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(temp_dir.path(), [0x11u8; 32]).expect("vault");
+        let ids = demo::populate_demo_vault(&mut vault).expect("populate demo vault");
+
+        // Normalized Arabic query without hamza matches Arabic note and OCR entry
+        let arabic_entry = vault.get_by_id(&ids.arabic_id).expect("arabic entry");
+        assert!(search_score("اعدادات الامان", &arabic_entry.text).is_some());
+
+        let ocr_entry = vault.get_by_id(&ids.ocr_id).expect("ocr entry");
+        assert!(search_score("اعدادات الامان", &ocr_entry.text).is_some());
+
+        // Prompt clip demonstrates live URL cleaning + user path anonymization (0 live secrets)
+        let prompt = vault.get_by_id(&ids.prompt_id).expect("prompt entry");
+        let cleaned = clean_tracking_urls(&prompt.text);
+        assert!(!cleaned.contains("utm_source="));
+        assert!(!cleaned.contains("fbclid="));
+
+        let redacted = sanitize_and_redact(&prompt.text);
+        assert!(redacted.contains("C:\\Users\\[USER]\\projects\\api-gateway\\config.toml"));
+        assert!(!redacted.contains("C:\\Users\\alex\\"));
+        assert!(!redacted.contains("utm_source="));
+        assert!(!redacted.contains("fbclid="));
+    }
+
+    #[test]
+    fn demo_vault_entries_contain_zero_secret_firewall_hits() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(temp_dir.path(), [0x22u8; 32]).expect("vault");
+        demo::populate_demo_vault(&mut vault).expect("populate demo vault");
+        assert!(!vault.entries().is_empty());
+
+        for entry in vault.entries() {
+            let text_hits = clipaegis_guard::scan_secrets(&entry.text);
+            assert!(
+                text_hits.is_empty(),
+                "demo entry {} must not contain live secret hits: {text_hits:?}",
+                entry.id
+            );
+            if let Some(ocr) = &entry.ocr_text {
+                let ocr_hits = clipaegis_guard::scan_secrets(ocr);
+                assert!(
+                    ocr_hits.is_empty(),
+                    "demo OCR entry {} must not contain live secret hits: {ocr_hits:?}",
+                    entry.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn panic_hotkey_requires_double_press_within_two_seconds() {
+        use std::time::{Duration, Instant};
+
+        let mut armed_until: Option<Instant> = None;
+        let t0 = Instant::now();
+
+        // First press arms for 2 seconds and must NOT trigger wipe
+        assert!(!app::advance_panic_hotkey_arm(&mut armed_until, t0));
+        assert!(armed_until.is_some());
+
+        // Second press after 2-second expiry re-arms instead of wiping
+        let t_late = t0 + Duration::from_secs(3);
+        assert!(!app::advance_panic_hotkey_arm(&mut armed_until, t_late));
+        assert!(armed_until.is_some());
+
+        // Second press within 2 seconds confirms wipe and clears armed state
+        let t_confirm = t_late + Duration::from_millis(500);
+        assert!(app::advance_panic_hotkey_arm(&mut armed_until, t_confirm));
+        assert!(armed_until.is_none());
+    }
+
+    #[test]
+    fn panic_chord_ignores_key_auto_repeat_events() {
+        let ctrl_alt = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let repeat_event = egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: true,
+            modifiers: ctrl_alt,
+        };
+        assert!(!app::is_non_repeat_panic_chord(&[repeat_event]));
+
+        let fresh_event = egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl_alt,
+        };
+        assert!(app::is_non_repeat_panic_chord(&[fresh_event]));
+    }
+}

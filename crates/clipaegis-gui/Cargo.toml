@@ -1,0 +1,20 @@
+[package]
+name = "clipaegis-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clipaegis-crypto.workspace = true
+clipaegis-guard.workspace = true
+clipaegis-win.workspace = true
+eframe.workspace = true
+egui.workspace = true
+wgpu.workspace = true
+image.workspace = true
+png.workspace = true
+base64.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

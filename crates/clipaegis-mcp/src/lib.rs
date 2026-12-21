@@ -1,0 +1,1087 @@
+use clipaegis_crypto::{ClipEntry, ClipKind, Vault};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
+
+/// Hard 16 MiB maximum frame size enforced strictly BEFORE body allocation.
+pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_MCP_HEADERS: usize = 64;
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+const SERVER_NAME: &str = "clipaegis";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const ERR_PARSE_ERROR: i64 = -32700;
+const ERR_INVALID_REQUEST: i64 = -32600;
+const ERR_METHOD_NOT_FOUND: i64 = -32601;
+const ERR_INVALID_PARAMS: i64 = -32602;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportFraming {
+    Newline,
+    ContentLength,
+}
+
+/// Runs the mandatory-redacted ClipAegis MCP server over `stdin` / `stdout`.
+///
+/// Opens (or initializes) the encrypted vault at `data_dir` and serves requests
+/// using auto-detected `Content-Length` or newline-delimited JSON-RPC 2.0 framing.
+/// If `vault.aegis` exists on disk, refreshes state before tool calls so clips
+/// captured concurrently by the desktop GUI are immediately visible.
+pub fn run_stdio_server(data_dir: &Path) -> Result<(), String> {
+    let mut vault = Vault::open(data_dir)
+        .map_err(|e| enforce_outbound_redaction(&format!("Failed to open ClipAegis vault: {e}")))?;
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let vault_file = data_dir.join("vault.aegis");
+
+    while let Some((framing, payload)) = read_next_frame(&mut reader)? {
+        if vault_file.exists() {
+            if let Ok(fresh) = Vault::open(data_dir) {
+                vault = fresh;
+            }
+        }
+        if let Some(response) = handle_jsonrpc_message(&mut vault, &payload) {
+            write_frame(&mut writer, framing, &response)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Processes a stream of MCP JSON-RPC 2.0 messages against `vault`, auto-detecting
+/// `Content-Length: <N>\r\n\r\n` vs. newline-delimited JSON-RPC per message and
+/// replying in the exact matching framing.
+pub fn process_mcp_stream<R: BufRead, W: Write>(
+    vault: &mut Vault,
+    mut reader: R,
+    mut writer: W,
+) -> Result<(), String> {
+    while let Some((framing, payload)) = read_next_frame(&mut reader)? {
+        if let Some(response) = handle_jsonrpc_message(vault, &payload) {
+            write_frame(&mut writer, framing, &response)?;
+        }
+    }
+    Ok(())
+}
+
+/// Handles a single raw JSON-RPC 2.0 message against `vault`.
+///
+/// Returns `None` for JSON-RPC notifications (such as `notifications/initialized`)
+/// and `Some(redacted_json_response)` for requests and protocol errors.
+///
+/// Every outbound string passes through the mandatory security gate so raw secrets
+/// and raw `C:\Users\<user>\` paths can never cross `stdio`.
+pub fn handle_jsonrpc_message(vault: &mut Vault, raw_json: &str) -> Option<String> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return Some(finalize_outbound_envelope(jsonrpc_error(
+            Value::Null,
+            ERR_PARSE_ERROR,
+            "Empty JSON-RPC payload",
+        )));
+    }
+
+    let parsed: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => {
+            let safe_err = enforce_outbound_redaction(&format!("Parse error: {e}"));
+            return Some(finalize_outbound_envelope(jsonrpc_error(
+                Value::Null,
+                ERR_PARSE_ERROR,
+                &safe_err,
+            )));
+        }
+    };
+
+    let obj = match parsed.as_object() {
+        Some(o) => o,
+        None => {
+            return Some(finalize_outbound_envelope(jsonrpc_error(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "Invalid Request: expected JSON object",
+            )));
+        }
+    };
+
+    let raw_id = obj.get("id").cloned();
+    let safe_id = sanitize_jsonrpc_id(raw_id.clone());
+
+    let jsonrpc_ok = obj
+        .get("jsonrpc")
+        .and_then(Value::as_str)
+        .map(|s| s == "2.0")
+        .unwrap_or(false);
+
+    let method = match obj.get("method").and_then(Value::as_str) {
+        Some(m) if !m.is_empty() && jsonrpc_ok => m,
+        _ => {
+            return Some(finalize_outbound_envelope(jsonrpc_error(
+                safe_id.unwrap_or(Value::Null),
+                ERR_INVALID_REQUEST,
+                "Invalid Request: requires jsonrpc=\"2.0\" and non-empty string method",
+            )));
+        }
+    };
+
+    // JSON-RPC notifications (no `id` or `notifications/*`) emit no response.
+    if method == "notifications/initialized"
+        || method.starts_with("notifications/")
+        || raw_id.is_none()
+    {
+        return None;
+    }
+
+    let req_id = safe_id.unwrap_or(Value::Null);
+    let params = obj.get("params");
+
+    let response = match method {
+        "initialize" => jsonrpc_result(
+            req_id,
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": SERVER_VERSION
+                }
+            }),
+        ),
+        "ping" => jsonrpc_result(req_id, json!({})),
+        "tools/list" => jsonrpc_result(req_id, tools_list_payload()),
+        "tools/call" => handle_tools_call(vault, req_id, params),
+        "resources/list" => jsonrpc_result(req_id, json!({ "resources": [] })),
+        "prompts/list" => jsonrpc_result(req_id, json!({ "prompts": [] })),
+        _ => {
+            let safe_msg = enforce_outbound_redaction(&format!("Method not found: {method}"));
+            jsonrpc_error(req_id, ERR_METHOD_NOT_FOUND, &safe_msg)
+        }
+    };
+
+    Some(finalize_outbound_envelope(response))
+}
+
+/// Mandatory outbound security gate (fail-closed; never panics or aborts under `panic = "abort"`):
+/// 1. Scrubs secrets, Windows/Unix/WSL user profile paths (including usernames with spaces), and
+///    Trojan-Source BiDi overrides via `clipaegis_guard::sanitize_and_redact`.
+/// 2. Scrubs tracking query parameters and zero-width URL homographs via
+///    `clipaegis_guard::clean_tracking_urls`.
+/// 3. Scrubs JSON-escaped Windows user profile paths (`C:\\Users\\<name>\\`).
+/// 4. Iteratively replaces any residual `scan_secrets` span if ever present, and fails closed
+///    to `"[REDACTED:UNSANITIZABLE_CONTENT]"` if any detector still fires after bounded passes.
+pub fn enforce_outbound_redaction(input: &str) -> String {
+    let pre_unescaped = scrub_json_escaped_user_paths(input);
+    let redacted = clipaegis_guard::sanitize_and_redact(&pre_unescaped);
+    let mut outbound =
+        scrub_json_escaped_user_paths(&clipaegis_guard::clean_tracking_urls(&redacted));
+
+    for _ in 0..8 {
+        let residual = clipaegis_guard::scan_secrets(&outbound);
+        if residual.is_empty() {
+            return outbound;
+        }
+        let next = clipaegis_guard::sanitize_and_redact(&outbound);
+        if next != outbound {
+            outbound = scrub_json_escaped_user_paths(&clipaegis_guard::clean_tracking_urls(&next));
+            continue;
+        }
+        // Fallback deterministic span replacement on valid UTF-8 boundaries (reverse order).
+        let mut manual = outbound.clone();
+        let mut spans = residual;
+        spans.sort_by_key(|a| std::cmp::Reverse(a.byte_range.0));
+        for m in spans {
+            let (start, end) = m.byte_range;
+            if start < end
+                && end <= manual.len()
+                && manual.is_char_boundary(start)
+                && manual.is_char_boundary(end)
+            {
+                let tag = format!("[REDACTED:{}]", m.rule_id);
+                manual.replace_range(start..end, &tag);
+            }
+        }
+        if manual == outbound {
+            break;
+        }
+        outbound = manual;
+    }
+
+    if !clipaegis_guard::scan_secrets(&outbound).is_empty() {
+        return "[REDACTED:UNSANITIZABLE_CONTENT]".to_string();
+    }
+    outbound
+}
+
+fn scrub_json_escaped_user_paths(input: &str) -> String {
+    // Handles double-escaped Windows paths such as `C:\\Users\\John Smith\\...` inside serialized JSON.
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if i + 11 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && &bytes[i + 1..i + 4] == b":\\\\"
+            && bytes[i + 4..i + 9].eq_ignore_ascii_case(b"users")
+            && &bytes[i + 9..i + 11] == b"\\\\"
+        {
+            let drive = bytes[i] as char;
+            let user_start = i + 11;
+            if let Some(rel_end) = input[user_start..].find("\\\\") {
+                let username = &input[user_start..user_start + rel_end];
+                if !username.is_empty()
+                    && username.len() <= 64
+                    && !username.eq_ignore_ascii_case("[USER]")
+                    && !username.contains('\\')
+                    && !username.contains('/')
+                    && !username.contains('"')
+                    && !username.contains('\n')
+                    && !username.contains('\r')
+                {
+                    out.push(drive);
+                    out.push_str(":\\\\Users\\\\[USER]\\\\");
+                    i = user_start + rel_end + 2;
+                    continue;
+                }
+            }
+        }
+
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn sanitize_jsonrpc_id(id: Option<Value>) -> Option<Value> {
+    match id {
+        None => None,
+        Some(Value::Null) => Some(Value::Null),
+        Some(Value::Number(n)) => Some(Value::Number(n)),
+        Some(Value::Bool(b)) => Some(Value::Bool(b)),
+        Some(Value::String(s)) => Some(Value::String(enforce_outbound_redaction(&s))),
+        // JSON-RPC 2.0 `id` SHOULD be String, Number, or Null; coerce unexpected containers safely.
+        Some(_) => Some(Value::Null),
+    }
+}
+
+const FAIL_CLOSED_JSONRPC_ERROR: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"[REDACTED:UNSANITIZABLE_CONTENT]"}}"#;
+
+fn finalize_outbound_envelope(envelope: String) -> String {
+    let scrubbed = scrub_json_escaped_user_paths(&envelope);
+    if clipaegis_guard::scan_secrets(&scrubbed).is_empty() {
+        return scrubbed;
+    }
+
+    let safe = enforce_outbound_redaction(&scrubbed);
+    if clipaegis_guard::scan_secrets(&safe).is_empty()
+        && serde_json::from_str::<Value>(&safe).is_ok()
+    {
+        return safe;
+    }
+
+    FAIL_CLOSED_JSONRPC_ERROR.to_string()
+}
+
+fn read_bounded_line_bytes<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    buf.clear();
+    let cap = (max_bytes as u64).saturating_add(1);
+    let bytes_read = reader
+        .by_ref()
+        .take(cap)
+        .read_until(b'\n', buf)
+        .map_err(|e| enforce_outbound_redaction(&format!("MCP stream read error: {e}")))?;
+
+    if bytes_read > max_bytes {
+        return Err(format!(
+            "MCP frame line exceeds maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    Ok(bytes_read)
+}
+
+fn parse_content_length_value(raw: &str) -> Result<usize, String> {
+    let digits = raw.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid Content-Length header: expected positive integer".to_string());
+    }
+    // Prevent arbitrarily long digit strings and overflow on 32/64-bit targets before allocation.
+    if digits.len() > 12 {
+        return Err(format!(
+            "Content-Length exceeds maximum allowed frame size of {MAX_MCP_FRAME_BYTES} bytes"
+        ));
+    }
+    let parsed: u64 = digits
+        .parse()
+        .map_err(|_| "Invalid Content-Length header: integer overflow".to_string())?;
+    if parsed == 0 {
+        return Err("Invalid Content-Length header: must be greater than 0".to_string());
+    }
+    if parsed > MAX_MCP_FRAME_BYTES as u64 {
+        return Err(format!(
+            "Content-Length {parsed} exceeds maximum allowed frame size of {MAX_MCP_FRAME_BYTES} bytes"
+        ));
+    }
+    Ok(parsed as usize)
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() < prefix.len() {
+        return None;
+    }
+    let head = input.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        input.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn read_next_frame<R: BufRead>(
+    reader: &mut R,
+) -> Result<Option<(TransportFraming, String)>, String> {
+    let mut line_bytes = Vec::with_capacity(256);
+
+    loop {
+        let bytes_read = read_bounded_line_bytes(reader, &mut line_bytes, MAX_MCP_FRAME_BYTES)?;
+        if bytes_read == 0 {
+            return Ok(None);
+        }
+
+        let line_str = std::str::from_utf8(&line_bytes)
+            .map_err(|_| "MCP stream error: frame is not valid UTF-8".to_string())?;
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let maybe_cl = strip_ascii_prefix_ignore_case(trimmed, "content-length:");
+        let is_ct_header = strip_ascii_prefix_ignore_case(trimmed, "content-type:").is_some();
+
+        if maybe_cl.is_some() || is_ct_header {
+            let mut content_len: Option<usize> = match maybe_cl {
+                Some(rest) => Some(parse_content_length_value(rest)?),
+                None => None,
+            };
+
+            let mut header_count = 1usize;
+            loop {
+                header_count += 1;
+                if header_count > MAX_MCP_HEADERS {
+                    return Err(format!(
+                        "MCP header block exceeded maximum header count ({MAX_MCP_HEADERS})"
+                    ));
+                }
+                let hdr_read =
+                    read_bounded_line_bytes(reader, &mut line_bytes, MAX_MCP_HEADER_LINE_BYTES)?;
+                if hdr_read == 0 {
+                    return Err("Unexpected EOF while reading MCP headers".to_string());
+                }
+                let hdr_str = std::str::from_utf8(&line_bytes)
+                    .map_err(|_| "MCP header is not valid UTF-8".to_string())?;
+                let hdr_trimmed = hdr_str.trim();
+                if hdr_trimmed.is_empty() {
+                    break;
+                }
+                if let Some(rest) = strip_ascii_prefix_ignore_case(hdr_trimmed, "content-length:") {
+                    content_len = Some(parse_content_length_value(rest)?);
+                }
+            }
+
+            let validated_len = content_len
+                .ok_or_else(|| "Missing Content-Length header in MCP header block".to_string())?;
+
+            // Safe allocation: `validated_len` is strictly proven `1..=MAX_MCP_FRAME_BYTES` (16 MiB).
+            let mut body = vec![0u8; validated_len];
+            reader
+                .read_exact(&mut body)
+                .map_err(|e| enforce_outbound_redaction(&format!("MCP body read error: {e}")))?;
+            let payload = String::from_utf8(body)
+                .map_err(|_| "MCP frame body is not valid UTF-8".to_string())?;
+            return Ok(Some((TransportFraming::ContentLength, payload)));
+        }
+
+        return Ok(Some((TransportFraming::Newline, trimmed.to_string())));
+    }
+}
+
+fn write_frame<W: Write>(
+    writer: &mut W,
+    framing: TransportFraming,
+    payload: &str,
+) -> Result<(), String> {
+    let outbound = if clipaegis_guard::scan_secrets(payload).is_empty() {
+        payload
+    } else {
+        FAIL_CLOSED_JSONRPC_ERROR
+    };
+
+    match framing {
+        TransportFraming::ContentLength => {
+            write!(
+                writer,
+                "Content-Length: {}\r\n\r\n{}",
+                outbound.len(),
+                outbound
+            )
+            .map_err(|e| enforce_outbound_redaction(&format!("MCP stdout write error: {e}")))?;
+        }
+        TransportFraming::Newline => {
+            writeln!(writer, "{outbound}")
+                .map_err(|e| enforce_outbound_redaction(&format!("MCP stdout write error: {e}")))?;
+        }
+    }
+
+    writer
+        .flush()
+        .map_err(|e| enforce_outbound_redaction(&format!("MCP stdout flush error: {e}")))
+}
+
+fn jsonrpc_result(id: Value, result: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+    .to_string()
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: &str) -> String {
+    let safe_message = enforce_outbound_redaction(message);
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": safe_message
+        }
+    })
+    .to_string()
+}
+
+fn tool_text_result(text: &str, is_error: bool) -> Value {
+    let safe_text = enforce_outbound_redaction(text);
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": safe_text
+            }
+        ],
+        "isError": is_error
+    })
+}
+
+fn tool_json_result(value: &Value, is_error: bool) -> Value {
+    let serialized = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    tool_text_result(&serialized, is_error)
+}
+
+fn tools_list_payload() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "list_recent_clips",
+                "description": "List recent encrypted clipboard vault entries with mandatory AI-safe secret redaction, tracking-URL cleaning, and local user-path anonymization.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "default": 20,
+                            "description": "Maximum number of clips to return (1..=200)."
+                        },
+                        "kind": {
+                            "type": "string",
+                            "enum": ["all", "text", "code", "link", "image_ocr"],
+                            "default": "all",
+                            "description": "Optional clip category filter."
+                        },
+                        "pinned_only": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "When true, return only pinned clips."
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "search_clips",
+                "description": "Fuzzy and Arabic-normalized search across redacted clipboard vault entries using clipaegis_guard::search_score. Raw secrets are scrubbed prior to scoring and output.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search query (supports English fuzzy matching and normalized Arabic search)."
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "default": 20,
+                            "description": "Maximum number of matching clips to return (1..=200)."
+                        }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "get_clip_redacted",
+                "description": "Fetch a single clipboard vault entry by ID with mandatory secret redaction, URL tracking parameter removal, and user-path scrubbing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "description": "Unique clip entry identifier."
+                        }
+                    },
+                    "required": ["id"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "sanitize_text_for_ai",
+                "description": "Scrub arbitrary text through ClipAegis's 65-rule Secret Firewall, tracking-URL cleaner, BiDi override stripper, and user-path anonymizer without ever echoing raw secrets.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": {
+                            "type": "string",
+                            "description": "Raw text to sanitize for AI prompts or external sharing."
+                        }
+                    },
+                    "required": ["text"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "vault_security_status",
+                "description": "Report encrypted vault posture: entry counts, blocked_secrets_count, incognito_paused status, DPAPI + AES-256-GCM encryption status, and active Secret Firewall detector count.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        ]
+    })
+}
+
+fn handle_tools_call(vault: &mut Vault, req_id: Value, params: Option<&Value>) -> String {
+    let params_obj = match params.and_then(Value::as_object) {
+        Some(o) => o,
+        None => {
+            return jsonrpc_error(
+                req_id,
+                ERR_INVALID_PARAMS,
+                "Invalid params: tools/call requires an object with 'name'",
+            );
+        }
+    };
+
+    let tool_name = match params_obj.get("name").and_then(Value::as_str) {
+        Some(n) if !n.is_empty() => n,
+        _ => {
+            return jsonrpc_error(
+                req_id,
+                ERR_INVALID_PARAMS,
+                "Invalid params: missing or empty tool 'name'",
+            );
+        }
+    };
+
+    let empty_args = Map::new();
+    let args = match params_obj.get("arguments") {
+        None | Some(Value::Null) => &empty_args,
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return jsonrpc_error(
+                req_id,
+                ERR_INVALID_PARAMS,
+                "Invalid params: 'arguments' must be a JSON object",
+            );
+        }
+    };
+
+    let result = match tool_name {
+        "list_recent_clips" => tool_list_recent_clips(vault, args),
+        "search_clips" => tool_search_clips(vault, args),
+        "get_clip_redacted" => tool_get_clip_redacted(vault, args),
+        "sanitize_text_for_ai" => tool_sanitize_text_for_ai(args),
+        "vault_security_status" => tool_vault_security_status(vault),
+        _ => {
+            let safe_err = enforce_outbound_redaction(&format!("Unknown tool: {tool_name}"));
+            return jsonrpc_error(req_id, ERR_INVALID_PARAMS, &safe_err);
+        }
+    };
+
+    jsonrpc_result(req_id, result)
+}
+
+fn parse_limit(args: &Map<String, Value>, default: usize) -> Result<usize, String> {
+    match args.get("limit") {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => {
+            let val = n
+                .as_u64()
+                .ok_or_else(|| "parameter 'limit' must be a positive integer".to_string())?;
+            if val == 0 {
+                return Err("parameter 'limit' must be at least 1".to_string());
+            }
+            Ok((val.min(200)) as usize)
+        }
+        Some(_) => Err("parameter 'limit' must be an integer".to_string()),
+    }
+}
+
+fn parse_kind_filter(args: &Map<String, Value>) -> Result<Option<ClipKind>, String> {
+    match args.get("kind") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let norm = s.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "" | "all" => Ok(None),
+                "text" => Ok(Some(ClipKind::Text)),
+                "code" => Ok(Some(ClipKind::Code)),
+                "link" => Ok(Some(ClipKind::Link)),
+                "image" | "image_ocr" | "ocr" => Ok(Some(ClipKind::ImageOcr)),
+                other => Err(enforce_outbound_redaction(&format!(
+                    "invalid 'kind' filter '{other}': expected all, text, code, link, or image_ocr"
+                ))),
+            }
+        }
+        Some(_) => Err("parameter 'kind' must be a string".to_string()),
+    }
+}
+
+fn redact_entry_to_json(entry: &ClipEntry, score: Option<i64>) -> Value {
+    let mut rule_ids = BTreeSet::new();
+    for m in clipaegis_guard::scan_secrets(&entry.text) {
+        rule_ids.insert(enforce_outbound_redaction(&m.rule_id));
+    }
+    if let Some(ocr) = entry.ocr_text.as_deref() {
+        for m in clipaegis_guard::scan_secrets(ocr) {
+            rule_ids.insert(enforce_outbound_redaction(&m.rule_id));
+        }
+    }
+
+    let safe_id = enforce_outbound_redaction(&entry.id);
+    let safe_text = enforce_outbound_redaction(&entry.text);
+    let safe_ocr = entry.ocr_text.as_deref().map(enforce_outbound_redaction);
+    let safe_source_app = enforce_outbound_redaction(&entry.source_app);
+    let safe_tags: Vec<String> = entry
+        .tags
+        .iter()
+        .map(|t| enforce_outbound_redaction(t))
+        .collect();
+    let redacted_rules: Vec<String> = rule_ids.into_iter().collect();
+    let redacted_char_count = safe_text.chars().count();
+
+    let mut obj = json!({
+        "id": safe_id,
+        "kind": entry.kind.as_str(),
+        "text": safe_text,
+        "ocr_text": safe_ocr,
+        "has_image": entry.image_png_b64.is_some(),
+        "image_dims": entry.image_dims,
+        "source_app": safe_source_app,
+        "created_at_ms": entry.created_at_ms,
+        "updated_at_ms": entry.updated_at_ms,
+        "pinned": entry.pinned,
+        "tags": safe_tags,
+        "char_count": redacted_char_count,
+        "sanitized": true,
+        "redacted_rule_ids": redacted_rules
+    });
+
+    if let (Some(sc), Some(map)) = (score, obj.as_object_mut()) {
+        map.insert("score".to_string(), json!(sc));
+    }
+
+    obj
+}
+
+fn tool_list_recent_clips(vault: &Vault, args: &Map<String, Value>) -> Value {
+    let limit = match parse_limit(args, 20) {
+        Ok(l) => l,
+        Err(e) => return tool_text_result(&e, true),
+    };
+    let kind_filter = match parse_kind_filter(args) {
+        Ok(k) => k,
+        Err(e) => return tool_text_result(&e, true),
+    };
+    let pinned_only = match args.get("pinned_only") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return tool_text_result("parameter 'pinned_only' must be a boolean", true),
+    };
+
+    let clips: Vec<Value> = vault
+        .entries()
+        .iter()
+        .filter(|e| !pinned_only || e.pinned)
+        .filter(|e| kind_filter.map(|k| e.kind == k).unwrap_or(true))
+        .take(limit)
+        .map(|e| redact_entry_to_json(e, None))
+        .collect();
+
+    let payload = json!({
+        "count": clips.len(),
+        "total_vault_entries": vault.entries().len(),
+        "mandatory_redaction": true,
+        "clips": clips
+    });
+    tool_json_result(&payload, false)
+}
+
+fn tool_search_clips(vault: &Vault, args: &Map<String, Value>) -> Value {
+    let raw_query = match args.get("query").and_then(Value::as_str) {
+        Some(q) => q,
+        None => {
+            return tool_text_result("parameter 'query' is required and must be a string", true)
+        }
+    };
+    let limit = match parse_limit(args, 20) {
+        Ok(l) => l,
+        Err(e) => return tool_text_result(&e, true),
+    };
+
+    // Score strictly against ALREADY-REDACTED representations so search cannot be abused
+    // as a character-by-character oracle against any secret in a poisoned vault.
+    let safe_query = enforce_outbound_redaction(raw_query);
+
+    let mut scored: Vec<(i64, i64, Value)> = Vec::new();
+    for entry in vault.entries() {
+        let safe_text = enforce_outbound_redaction(&entry.text);
+        let safe_ocr = entry
+            .ocr_text
+            .as_deref()
+            .map(enforce_outbound_redaction)
+            .unwrap_or_default();
+        let safe_tags: Vec<String> = entry
+            .tags
+            .iter()
+            .map(|t| enforce_outbound_redaction(t))
+            .collect();
+        let safe_source = enforce_outbound_redaction(&entry.source_app);
+
+        let searchable = format!(
+            "{} {} {} {}",
+            safe_text,
+            safe_ocr,
+            safe_tags.join(" "),
+            safe_source
+        );
+
+        if let Some(score) = clipaegis_guard::search_score(&safe_query, &searchable) {
+            scored.push((
+                score,
+                entry.updated_at_ms,
+                redact_entry_to_json(entry, Some(score)),
+            ));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let clips: Vec<Value> = scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, item)| item)
+        .collect();
+
+    let payload = json!({
+        "query": safe_query,
+        "count": clips.len(),
+        "mandatory_redaction": true,
+        "clips": clips
+    });
+    tool_json_result(&payload, false)
+}
+
+fn tool_get_clip_redacted(vault: &Vault, args: &Map<String, Value>) -> Value {
+    let id = match args.get("id").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => {
+            return tool_text_result(
+                "parameter 'id' is required and must be a non-empty string",
+                true,
+            )
+        }
+    };
+
+    match vault.get_by_id(id) {
+        Some(entry) => {
+            let payload = json!({
+                "mandatory_redaction": true,
+                "clip": redact_entry_to_json(entry, None)
+            });
+            tool_json_result(&payload, false)
+        }
+        None => {
+            let safe_id = enforce_outbound_redaction(id);
+            tool_text_result(&format!("Clip entry not found: {safe_id}"), true)
+        }
+    }
+}
+
+fn tool_sanitize_text_for_ai(args: &Map<String, Value>) -> Value {
+    let raw_text = match args.get("text").and_then(Value::as_str) {
+        Some(t) => t,
+        None => return tool_text_result("parameter 'text' is required and must be a string", true),
+    };
+
+    let matches = clipaegis_guard::scan_secrets(raw_text);
+    let mut rule_ids = BTreeSet::new();
+    let mut categories = BTreeSet::new();
+    for m in &matches {
+        rule_ids.insert(enforce_outbound_redaction(&m.rule_id));
+        categories.insert(enforce_outbound_redaction(&m.category));
+    }
+
+    let cleaned_urls_only = clipaegis_guard::clean_tracking_urls(raw_text);
+    let urls_cleaned = cleaned_urls_only != raw_text;
+    let sanitized_text = enforce_outbound_redaction(raw_text);
+
+    let rule_vec: Vec<String> = rule_ids.into_iter().collect();
+    let cat_vec: Vec<String> = categories.into_iter().collect();
+
+    let payload = json!({
+        "sanitized_text": sanitized_text,
+        "secrets_redacted_count": matches.len(),
+        "redacted_rule_ids": rule_vec,
+        "redacted_categories": cat_vec,
+        "urls_cleaned": urls_cleaned,
+        "modified": sanitized_text != raw_text,
+        "mandatory_redaction": true
+    });
+    tool_json_result(&payload, false)
+}
+
+fn tool_vault_security_status(vault: &Vault) -> Value {
+    let entries = vault.entries();
+    let pinned_count = entries.iter().filter(|e| e.pinned).count();
+    let unpinned_count = entries.len().saturating_sub(pinned_count);
+
+    let mut text_count = 0usize;
+    let mut code_count = 0usize;
+    let mut link_count = 0usize;
+    let mut ocr_count = 0usize;
+    for e in entries {
+        match e.kind {
+            ClipKind::Text => text_count += 1,
+            ClipKind::Code => code_count += 1,
+            ClipKind::Link => link_count += 1,
+            ClipKind::ImageOcr => ocr_count += 1,
+        }
+    }
+
+    let cfg = vault.config();
+    let detector_count = clipaegis_guard::detector_catalog().len();
+
+    let payload = json!({
+        "total_entries": entries.len(),
+        "pinned_entries": pinned_count,
+        "unpinned_entries": unpinned_count,
+        "entries_by_kind": {
+            "text": text_count,
+            "code": code_count,
+            "link": link_count,
+            "image_ocr": ocr_count
+        },
+        "max_unpinned_items": cfg.max_unpinned_items,
+        "auto_clear_secrets_secs": cfg.auto_clear_secrets_secs,
+        "blocked_secrets_count": cfg.blocked_secrets_count,
+        "incognito_paused": vault.is_incognito(),
+        "dpapi_key_wrapping_active": true,
+        "aead_cipher": "AES-256-GCM",
+        "dpapi_aead_active": true,
+        "mandatory_mcp_redaction": true,
+        "detector_rule_count": detector_count,
+        "max_mcp_frame_bytes": MAX_MCP_FRAME_BYTES
+    });
+    tool_json_result(&payload, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn synthetic_openai_key() -> String {
+        let prefix = "sk-proj-";
+        let body = "A9b8C7d6E5f4G3h2I1j0K9l8M7n6O5p4Q3r2S1t0U9v8W7x6";
+        format!("{prefix}{body}")
+    }
+
+    fn synthetic_github_token() -> String {
+        let prefix = "ghp_";
+        let body = "1234567890abcdefghijklmnopqrstuvwxyzABCD";
+        format!("{prefix}{body}")
+    }
+
+    #[test]
+    fn rejects_oversized_content_length_before_allocation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x42; 32]).expect("vault");
+
+        let oversized = MAX_MCP_FRAME_BYTES + 1;
+        let stream = format!("Content-Length: {oversized}\r\n\r\n{{}}");
+        let mut out = Vec::new();
+        let err = process_mcp_stream(&mut vault, Cursor::new(stream.into_bytes()), &mut out)
+            .expect_err("must reject >16 MiB Content-Length");
+        assert!(err.contains("exceeds maximum allowed frame size"));
+        assert!(out.is_empty());
+
+        // Huge 64-bit integer overflow attempt
+        let overflow_stream = b"Content-Length: 999999999999999999999999999999\r\n\r\n{}".to_vec();
+        let err2 = process_mcp_stream(&mut vault, Cursor::new(overflow_stream), &mut out)
+            .expect_err("must reject huge integer Content-Length");
+        assert!(err2.contains("Content-Length"));
+    }
+
+    #[test]
+    fn poisoned_vault_never_leaks_secrets_across_both_framings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x77; 32]).expect("vault");
+
+        let secret_oai = synthetic_openai_key();
+        let secret_gh = synthetic_github_token();
+        let poisoned_clip = format!(
+            "Config at C:\\Users\\alex\\projects\\app\\.env has OPENAI_API_KEY={secret_oai} and GH={secret_gh} plus https://example.com/docs?utm_source=newsletter&id=42"
+        );
+
+        let inserted = vault
+            .insert_text(
+                poisoned_clip,
+                ClipKind::Code,
+                "WindowsTerminal.exe".to_string(),
+                vec![
+                    format!("tag-{secret_gh}"),
+                    "C:\\Users\\alex\\notes".to_string(),
+                ],
+                false,
+            )
+            .expect("insert")
+            .expect("entry");
+
+        // 1. Newline-delimited JSON-RPC framing
+        let req_list = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "list_recent_clips",
+                "arguments": { "limit": 10 }
+            }
+        })
+        .to_string();
+        let req_get = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "get_clip_redacted",
+                "arguments": { "id": inserted.id }
+            }
+        })
+        .to_string();
+
+        let newline_input = format!("{req_list}\n{req_get}\n");
+        let mut newline_out = Vec::new();
+        process_mcp_stream(
+            &mut vault,
+            Cursor::new(newline_input.into_bytes()),
+            &mut newline_out,
+        )
+        .expect("newline stream ok");
+        let newline_str = String::from_utf8(newline_out).expect("utf8");
+        assert!(!newline_str.contains(&secret_oai));
+        assert!(!newline_str.contains(&secret_gh));
+        assert!(!newline_str.contains("Users\\alex"));
+        assert!(!newline_str.contains("Users\\\\alex"));
+        assert!(!newline_str.contains("utm_source="));
+        assert!(newline_str.contains("[USER]"));
+
+        // 2. Content-Length framing (including search oracle attempt & sanitize_text_for_ai)
+        let req_search = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "search_clips",
+                "arguments": { "query": "projects" }
+            }
+        })
+        .to_string();
+        let req_sanitize = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "sanitize_text_for_ai",
+                "arguments": {
+                    "text": format!(
+                        "Leak test {secret_oai} in C:\\Users\\devuser\\key.pem https://example.com/docs?fbclid=12345&tab=api"
+                    )
+                }
+            }
+        })
+        .to_string();
+
+        let cl_input = format!(
+            "Content-Length: {}\r\n\r\n{}Content-Length: {}\r\n\r\n{}",
+            req_search.len(),
+            req_search,
+            req_sanitize.len(),
+            req_sanitize
+        );
+        let mut cl_out = Vec::new();
+        process_mcp_stream(&mut vault, Cursor::new(cl_input.into_bytes()), &mut cl_out)
+            .expect("content-length stream ok");
+        let cl_str = String::from_utf8(cl_out).expect("utf8");
+        assert!(cl_str.starts_with("Content-Length: "));
+        assert!(!cl_str.contains(&secret_oai));
+        assert!(!cl_str.contains(&secret_gh));
+        assert!(!cl_str.contains("devuser"));
+        assert!(!cl_str.contains("fbclid="));
+    }
+
+    #[test]
+    fn scrubs_space_containing_usernames_and_fails_closed_without_panicking() {
+        let escaped = r#"{"note":"Path C:\\Users\\John Smith\\Documents\\secrets.txt"}"#;
+        let out = enforce_outbound_redaction(escaped);
+        assert!(!out.contains("John Smith"), "leaked spaced username: {out}");
+        assert!(out.contains(r"C:\\Users\\[USER]\\Documents\\secrets.txt"));
+
+        // Verify write_frame fails closed instead of panicking if handed raw unredacted text
+        let raw_secret = synthetic_openai_key();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, TransportFraming::Newline, &raw_secret)
+            .expect("fail-closed write must succeed without abort");
+        let written = String::from_utf8(wire).expect("utf8");
+        assert!(!written.contains(&raw_secret));
+        assert!(written.contains("[REDACTED:UNSANITIZABLE_CONTENT]"));
+    }
+}

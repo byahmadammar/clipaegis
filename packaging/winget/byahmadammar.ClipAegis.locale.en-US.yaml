@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: byahmadammar.ClipAegis
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Ahmed Ammar
+PublisherUrl: https://github.com/byahmadammar
+PublisherSupportUrl: https://github.com/byahmadammar/clipaegis/issues
+PackageName: ClipAegis
+PackageUrl: https://github.com/byahmadammar/clipaegis
+License: MIT
+LicenseUrl: https://github.com/byahmadammar/clipaegis/blob/main/LICENSE
+ShortDescription: Zero-cloud DPAPI + AES-256-GCM Windows clipboard vault, 65-rule Secret Firewall, offline WinRT OCR, and mandatory-redacted MCP server.
+Description: ClipAegis protects developer and power-user clipboards on Windows 11 with a hardware/user-bound DPAPI + AES-256-GCM encrypted portable vault, a 65-rule Secret Firewall that blocks API keys, seed phrases, and credit cards from ever touching disk, Smart Paste URL & user-path sanitization, offline Windows.Media.Ocr image extraction, <10 ms cryptographic Panic Wipe, bilingual English/Arabic GPU UI, and a mandatory-redacted stdio MCP server for AI coding agents.
+Moniker: clipaegis
+Tags:
+  - clipboard
+  - clipboard-manager
+  - security
+  - privacy
+  - encryption
+  - dpapi
+  - secret-scanner
+  - ocr
+  - mcp
+  - rust
+  - portable
+ReleaseNotesUrl: https://github.com/byahmadammar/clipaegis/releases/tag/v1.0.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

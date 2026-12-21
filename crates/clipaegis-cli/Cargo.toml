@@ -1,0 +1,33 @@
+[package]
+name = "clipaegis-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Unified portable Windows binary for ClipAegis: GPU GUI, CLI, doctor, wipe, and mandatory-redacted MCP server."
+
+[[bin]]
+name = "clipaegis"
+path = "src/main.rs"
+
+[[test]]
+name = "adversarial_security"
+path = "../../tests/adversarial_security.rs"
+
+[dependencies]
+clipaegis-crypto.workspace = true
+clipaegis-guard.workspace = true
+clipaegis-win.workspace = true
+clipaegis-mcp.workspace = true
+clipaegis-gui.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+tempfile.workspace = true
