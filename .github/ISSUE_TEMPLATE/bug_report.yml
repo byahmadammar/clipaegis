@@ -1,0 +1,94 @@
+name: Bug Report
+description: Report a crash, UI glitch, clipboard capture defect, OCR issue, or CLI/MCP bug in ClipAegis.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security vulnerabilities:** Do **not** open a public issue for cryptographic flaws, Secret Firewall bypasses, Win32 memory-safety bugs, or MCP redaction escapes. Report them privately via [GitHub Security Advisories](https://github.com/byahmadammar/clipaegis/security/advisories/new) — see [`SECURITY.md`](https://github.com/byahmadammar/clipaegis/blob/main/SECURITY.md).
+        >
+        > **Zero-secret rule:** Never paste real API keys, tokens, seed phrases, passwords, or personal `C:\Users\<name>\` paths into issues. Scrub terminal output first with `clipaegis redact --stdin`.
+
+  - type: input
+    id: version
+    attributes:
+      label: ClipAegis Version & Install Method
+      description: Include the version (`clipaegis --version`), install channel, and optional `clipaegis.exe` SHA-256.
+      placeholder: "v1.1.0 — Portable ZIP / Scoop / WinGet / built from source"
+    validations:
+      required: true
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows Version & Environment
+      description: Output of `winver` (Windows edition, version, OS build) plus keyboard layout / display DPI if UI-related.
+      placeholder: "Windows 11 24H2 (OS Build 26100.xxxx), x64, 125% DPI, EN/AR layout"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected ClipAegis Surface
+      description: Select the primary area where the bug occurs.
+      options:
+        - "Desktop GUI (Obsidian Aegis Vault)"
+        - "Quick-Paste HUD (Alt+V)"
+        - "Secret Firewall / Smart Paste Sanitizer (Ctrl+Shift+R / Ctrl+R)"
+        - "CLI (list / search / redact / wipe / doctor)"
+        - "MCP Server (clipaegis mcp)"
+        - "Offline WinRT OCR (Windows.Media.Ocr)"
+        - "Encrypted Vault / DPAPI / Panic Wipe"
+        - "Packaging / Installation (Portable ZIP / Scoop / WinGet)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the defect clearly and concisely.
+      placeholder: "Explain what occurred and any error dialog or toast shown."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to reproduce using synthetic (non-secret) inputs.
+      placeholder: |
+        1. Launch ClipAegis (`clipaegis.exe`).
+        2. Copy synthetic text "..." or press `Alt+V` / `Ctrl+Shift+R`.
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect ClipAegis to do instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted Diagnostics (`clipaegis doctor --json`) or Logs
+      description: Optional. Run `clipaegis doctor --json | clipaegis redact --stdin` and verify no personal paths or real secrets remain before pasting.
+      render: json
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety_checks
+    attributes:
+      label: Pre-Submission Safety Checks
+      options:
+        - label: "I confirm this is NOT a security vulnerability (security vulnerabilities must be reported privately via GitHub Security Advisories per SECURITY.md)."
+          required: true
+        - label: "I have stripped all real API keys, credentials, private keys, seed phrases, and personal Windows usernames from this report."
+          required: true

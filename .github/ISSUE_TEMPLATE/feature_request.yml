@@ -1,0 +1,63 @@
+name: Feature Request
+description: Propose a new Secret Firewall detector, workflow improvement, shortcut, or capability for ClipAegis.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Core ClipAegis invariants:** ClipAegis is strictly **zero-cloud, zero-telemetry, and zero-network**, with an encrypted DPAPI + AES-256-GCM local vault and a mandatory-redacted fail-closed MCP server.
+        >
+        > If you are reporting a Secret Firewall bypass or security weakness, please report it privately via [GitHub Security Advisories](https://github.com/byahmadammar/clipaegis/security/advisories/new) (see [`SECURITY.md`](https://github.com/byahmadammar/clipaegis/blob/main/SECURITY.md)).
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Target ClipAegis Surface
+      options:
+        - "Desktop GUI (Obsidian Aegis Vault)"
+        - "Quick-Paste HUD (Alt+V)"
+        - "Secret Firewall / New Detector Rule"
+        - "Smart Paste Sanitizer / URL & Path Cleaner"
+        - "CLI (clipaegis)"
+        - "MCP Server (clipaegis mcp)"
+        - "Offline WinRT OCR (Windows.Media.Ocr)"
+        - "Arabic RTL / Localization"
+        - "Packaging / Distribution (ZIP / Scoop / WinGet)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Friction
+      description: What security gap or daily clipboard friction are you trying to solve?
+      placeholder: "Describe the workflow pain point or missing protection."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behavior. For a new Secret Firewall rule, include the vendor documentation link, token prefix/length pattern, synthetic (never real) example format, and potential false positives.
+    validations:
+      required: true
+
+  - type: textarea
+    id: security_impact
+    attributes:
+      label: Security, Privacy & Threat-Model Considerations
+      description: Optional. Note any impact on DPAPI/AES-256-GCM vault storage, disk-write behavior, password-manager exclusions, or MCP outbound redaction.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Alignment Checks
+      options:
+        - label: "This proposal preserves ClipAegis's zero-cloud, zero-telemetry, offline-only design."
+          required: true
+        - label: "Any example strings included above are 100% synthetic (no real credentials or personal paths)."
+          required: true

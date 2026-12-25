@@ -9,14 +9,18 @@ $CargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
 $GitCmd = 'C:\Program Files\Git\cmd'
 $env:PATH = "$CargoBin;$GitCmd;$env:PATH"
 
-$Version = '1.0.0'
-$ReleaseDir = Join-Path $RepoRoot 'release_publish_v100'
+$CargoTomlRaw = Get-Content (Join-Path $RepoRoot 'Cargo.toml') -Raw
+$VerMatch = [regex]::Match($CargoTomlRaw, '(?m)^version\s*=\s*"([^"]+)"')
+if (-not $VerMatch.Success) { throw "Could not read workspace version from Cargo.toml" }
+$Version = $VerMatch.Groups[1].Value
+$VerTag = ($Version -replace '\.', '')
+$ReleaseDir = Join-Path $RepoRoot "release_publish_v$VerTag"
 $PortableDir = Join-Path $ReleaseDir "ClipAegis-v$Version-Portable"
 $ZipPath = Join-Path $ReleaseDir "ClipAegis-v$Version-win-x64-Portable.zip"
 $ShaPath = "$ZipPath.sha256"
 $RootManifestPath = Join-Path $ReleaseDir 'BUILD_MANIFEST.json'
 $ExeSource = Join-Path $RepoRoot 'target\x86_64-pc-windows-msvc\release\clipaegis.exe'
-$DefenderLog = Join-Path $ReleaseDir 'defender_scan_v100.log'
+$DefenderLog = Join-Path $ReleaseDir "defender_scan_v$VerTag.log"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if (-not (Test-Path $ExeSource)) {
@@ -123,22 +127,43 @@ Write-Host "[package] ZIP: $ZipFileName ($ZipBytes bytes)"
 Write-Host "[package] ZIP SHA-256: $ZipSha256"
 Write-Host "[package] EXE SHA-256: $ExeSha256"
 
-# Sync SHA-256 into Scoop and Winget manifests (UTF-8 without BOM).
+# Sync version & SHA-256 into Scoop and Winget manifests (UTF-8 without BOM).
 $ScoopPath = Join-Path $RepoRoot 'packaging\clipaegis.json'
 if (Test-Path $ScoopPath) {
     $Scoop = Get-Content $ScoopPath -Raw | ConvertFrom-Json
-    $Scoop.hash = $ZipSha256
+    $Scoop.version = $Version
+    if ($Scoop.PSObject.Properties.Name -contains 'architecture' -and $null -ne $Scoop.architecture.'64bit') {
+        $Scoop.architecture.'64bit'.url = "https://github.com/byahmadammar/clipaegis/releases/download/v$Version/ClipAegis-v$Version-win-x64-Portable.zip"
+        $Scoop.architecture.'64bit'.hash = $ZipSha256
+    } else {
+        $Scoop.url = "https://github.com/byahmadammar/clipaegis/releases/download/v$Version/ClipAegis-v$Version-win-x64-Portable.zip"
+        $Scoop.hash = $ZipSha256
+    }
+    $Scoop.extract_dir = "ClipAegis-v$Version-Portable"
     $ScoopJson = ($Scoop | ConvertTo-Json -Depth 8) + "`n"
     [System.IO.File]::WriteAllText($ScoopPath, $ScoopJson, $Utf8NoBom)
-    Write-Host "[package] Synced Scoop packaging\clipaegis.json hash."
+    Write-Host "[package] Synced Scoop packaging\clipaegis.json version & hash."
 }
 
 $WingetInstaller = Join-Path $RepoRoot 'packaging\winget\byahmadammar.ClipAegis.installer.yaml'
 if (Test-Path $WingetInstaller) {
     $WingetRaw = Get-Content $WingetInstaller -Raw
-    $WingetUpdated = [regex]::Replace($WingetRaw, '(?m)^(\s*InstallerSha256:\s*)[0-9A-Fa-f]{64}\s*$', "`${1}$($ZipSha256.ToUpperInvariant())")
+    $WingetUpdated = [regex]::Replace($WingetRaw, '(?m)^(PackageVersion:\s*).+$', "`${1}$Version")
+    $WingetUpdated = [regex]::Replace($WingetUpdated, 'ClipAegis-v[0-9]+\.[0-9]+\.[0-9]+-Portable', "ClipAegis-v$Version-Portable")
+    $WingetUpdated = [regex]::Replace($WingetUpdated, 'download/v[0-9]+\.[0-9]+\.[0-9]+/ClipAegis-v[0-9]+\.[0-9]+\.[0-9]+-win-x64-Portable\.zip', "download/v$Version/ClipAegis-v$Version-win-x64-Portable.zip")
+    $WingetUpdated = [regex]::Replace($WingetUpdated, '(?m)^(\s*InstallerSha256:\s*)[0-9A-Fa-f]{64}\s*$', "`${1}$($ZipSha256.ToUpperInvariant())")
     [System.IO.File]::WriteAllText($WingetInstaller, $WingetUpdated, $Utf8NoBom)
-    Write-Host "[package] Synced Winget byahmadammar.ClipAegis.installer.yaml InstallerSha256."
+    Write-Host "[package] Synced Winget byahmadammar.ClipAegis.installer.yaml version & InstallerSha256."
+}
+
+foreach ($wm in @('byahmadammar.ClipAegis.yaml', 'byahmadammar.ClipAegis.locale.en-US.yaml')) {
+    $wmPath = Join-Path $RepoRoot "packaging\winget\$wm"
+    if (Test-Path $wmPath) {
+        $raw = Get-Content $wmPath -Raw
+        $upd = [regex]::Replace($raw, '(?m)^(PackageVersion:\s*).+$', "`${1}$Version")
+        $upd = [regex]::Replace($upd, 'releases/tag/v[0-9]+\.[0-9]+\.[0-9]+', "releases/tag/v$Version")
+        [System.IO.File]::WriteAllText($wmPath, $upd, $Utf8NoBom)
+    }
 }
 
 function Find-BytesCaseSensitive {
@@ -189,7 +214,7 @@ foreach ($n in $Needles) {
     $EncodedNeedles += [PSCustomObject]@{ Label = 'UTF-16LE'; TextLen = $n.Length; Bytes = [System.Text.Encoding]::Unicode.GetBytes($n) }
 }
 
-$ExcludedDirs = @('.git', 'target', 'sandbox_staging', 'sandbox_results', 'release_publish_v100')
+$ExcludedDirs = @('.git', 'target', 'sandbox_staging', 'sandbox_results', 'release_publish_v100', "release_publish_v$VerTag")
 $FilesToScan = @()
 Get-ChildItem -Path $RepoRoot -Recurse -File -Force | ForEach-Object {
     $rel = $_.FullName.Substring($RepoRoot.Length).TrimStart('\', '/')
@@ -255,4 +280,4 @@ foreach ($scanTarget in @($StagedExe, $ZipPath)) {
     }
 }
 [System.IO.File]::WriteAllText($DefenderLog, (($DefenderOut -join "`n") + "`n"), $Utf8NoBom)
-Write-Host "[defender] PASSED (2 scans, ExitCode: 0). Log written to release_publish_v100\defender_scan_v100.log"
+Write-Host "[defender] PASSED (2 scans, ExitCode: 0). Log written to release_publish_v$VerTag\defender_scan_v$VerTag.log"
