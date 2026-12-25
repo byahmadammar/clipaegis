@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
@@ -41,16 +41,62 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-pub(crate) fn instance_mutex_name(data_dir: &Path) -> String {
-    let resolved = std::fs::canonicalize(data_dir).unwrap_or_else(|_| {
-        if data_dir.is_absolute() {
-            data_dir.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(data_dir))
-                .unwrap_or_else(|_| data_dir.to_path_buf())
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
-    });
+    }
+    out
+}
+
+pub(crate) fn instance_mutex_name(data_dir: &Path) -> String {
+    let abs = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(data_dir))
+            .unwrap_or_else(|_| data_dir.to_path_buf())
+    };
+    let lex = lexical_normalize_path(&abs);
+
+    // Canonicalize the deepest existing ancestor so non-existent leaf directories, `..`,
+    // 8.3 short paths, and symlinked parents produce the exact same mutex name before
+    // AND after `Vault::open` creates `data_dir`.
+    let resolved = if let Ok(canon) = std::fs::canonicalize(&lex) {
+        canon
+    } else {
+        let mut cursor = lex.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut found_canon = None;
+        while let Some(parent) = cursor.parent() {
+            if let Some(name) = cursor.file_name() {
+                tail.push(name.to_os_string());
+            }
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                found_canon = Some(canon_parent);
+                break;
+            }
+            cursor = parent;
+        }
+        match found_canon {
+            Some(mut base) => {
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                base
+            }
+            None => lex,
+        }
+    };
+
     let raw = resolved.to_string_lossy();
     let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     let normalized = stripped

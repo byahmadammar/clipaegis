@@ -554,4 +554,23 @@ mod tests {
         };
         assert!(app::is_non_repeat_panic_chord(&[fresh_event]));
     }
+
+    #[test]
+    fn stage3_redteam_extreme_config_auto_clear_and_timestamps_never_overflow() {
+        let now = std::time::Instant::now();
+        let (clamped, auto_clear_at, expires_at) =
+            app::compute_secret_alert_deadlines(now, u64::MAX, true);
+        assert_eq!(clamped, 86_400);
+        assert!(auto_clear_at.is_some());
+        assert!(expires_at >= now);
+
+        let (zero_clamped, no_auto, exp_zero) = app::compute_secret_alert_deadlines(now, 0, false);
+        assert_eq!(zero_clamped, 0);
+        assert!(no_auto.is_none());
+        assert!(exp_zero > now);
+
+        // Extreme i64::MIN / i64::MAX timestamps must never panic on subtraction overflow
+        assert_eq!(app::safe_elapsed_secs(i64::MAX, i64::MIN), i64::MAX / 1000);
+        assert_eq!(app::safe_elapsed_secs(i64::MIN, i64::MAX), i64::MIN / 1000);
+    }
 }

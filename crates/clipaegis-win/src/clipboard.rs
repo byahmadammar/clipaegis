@@ -411,7 +411,7 @@ pub(crate) fn decode_dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), WinE
                 .and_then(|v| v.checked_add(palette_bytes))
                 .ok_or_else(|| WinError("DIB pixel offset overflow".into()))?;
             (offset, Some((r_mask, g_mask, b_mask, 0u32)))
-        } else {
+        } else if bi_size >= 52 {
             let r_mask = read_u32_le(dib, 40).unwrap_or(0x00FF_0000);
             let g_mask = read_u32_le(dib, 44).unwrap_or(0x0000_FF00);
             let b_mask = read_u32_le(dib, 48).unwrap_or(0x0000_00FF);
@@ -424,6 +424,10 @@ pub(crate) fn decode_dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), WinE
                 .checked_add(palette_bytes)
                 .ok_or_else(|| WinError("DIB pixel offset overflow".into()))?;
             (offset, Some((r_mask, g_mask, b_mask, a_mask)))
+        } else {
+            return Err(WinError(format!(
+                "Invalid BI_BITFIELDS DIB header size: {bi_size}"
+            )));
         }
     } else {
         let offset = bi_size
@@ -695,8 +699,10 @@ where
     }
 
     // 6. Fallback to CF_DIB and encode to PNG.
-    if let Some(raw_dib) = read_clipboard_bytes(u32::from(CF_DIB), MAX_CLIPBOARD_IMAGE_BYTES) {
-        if let Ok((width, height, rgba)) = decode_dib_to_rgba(&raw_dib) {
+    if let Some(mut raw_dib) = read_clipboard_bytes(u32::from(CF_DIB), MAX_CLIPBOARD_IMAGE_BYTES) {
+        let decoded = decode_dib_to_rgba(&raw_dib);
+        raw_dib.zeroize();
+        if let Ok((width, height, rgba)) = decoded {
             if let Ok(png_bytes) = encode_rgba_to_png(width, height, &rgba) {
                 return Ok(ClipboardSnapshot::ImageRgba {
                     width,
@@ -930,6 +936,8 @@ fn auto_clear_scheduler() -> &'static Arc<AutoClearScheduler> {
     })
 }
 
+const MAX_AUTO_CLEAR_DELAY_SECS: u64 = 86_400;
+
 /// Arms a single coalesced background auto-clear timer that clears the clipboard after
 /// `delay_secs` only if its sequence number still equals `expected_seq`.
 ///
@@ -937,7 +945,11 @@ fn auto_clear_scheduler() -> &'static Arc<AutoClearScheduler> {
 /// bursts because any newer copy invalidates previous sequence numbers anyway.
 pub fn schedule_secret_auto_clear(expected_seq: u32, delay_secs: u64) {
     let sched = auto_clear_scheduler();
-    let deadline = Instant::now() + Duration::from_secs(delay_secs);
+    let clamped_secs = delay_secs.min(MAX_AUTO_CLEAR_DELAY_SECS);
+    let now = Instant::now();
+    let deadline = now
+        .checked_add(Duration::from_secs(clamped_secs))
+        .unwrap_or(now);
     let mut guard = match sched.pending.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),

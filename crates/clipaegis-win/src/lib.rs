@@ -421,11 +421,51 @@ mod tests {
     }
 
     #[test]
+    fn stage3_redteam_instance_mutex_name_invariant_before_and_after_dir_creation() {
+        let base = std::env::temp_dir().join(format!(
+            "clipaegis-mutex-invariant-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create base");
+
+        // Non-existent path containing `..` segment BEFORE creation vs canonical path AFTER creation!
+        let pre_create = base.join("sub").join("..").join("vault_data");
+        let name_before = instance::instance_mutex_name(&pre_create);
+
+        let canonical_target = base.join("vault_data");
+        std::fs::create_dir_all(&canonical_target).expect("create target");
+        let name_after = instance::instance_mutex_name(&canonical_target);
+        let name_after_dotdot = instance::instance_mutex_name(&pre_create);
+
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            name_before, name_after,
+            "instance mutex name changed after data_dir creation (single-writer lock bypass!)"
+        );
+        assert_eq!(name_before, name_after_dotdot);
+    }
+
+    #[test]
     fn coalesced_auto_clear_scheduler_handles_rapid_burst_without_panic() {
         // Arm 200 rapid sequence updates; coalesced single-worker scheduler must not spawn 200 threads.
         for seq in 10_000u32..10_200u32 {
             schedule_secret_auto_clear(seq, 3600);
         }
+        // Extreme delay_secs (e.g. crafted config.json u64::MAX) must clamp safely without Instant overflow panic.
+        schedule_secret_auto_clear(99_999, u64::MAX);
+    }
+
+    #[test]
+    fn dib_rejects_malformed_intermediate_bitfields_header_size() {
+        let mut dib = vec![0u8; 64];
+        dib[0..4].copy_from_slice(&44u32.to_le_bytes()); // invalid biSize between 40 and 52
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
+        assert!(clipboard::decode_dib_to_rgba(&dib).is_err());
     }
 
     #[test]

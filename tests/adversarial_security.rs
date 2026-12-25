@@ -1304,9 +1304,13 @@ fn adversarial_secret_firewall_bypasses_and_format_regressions() {
     }
     ppk.push("Private-Lines: 30".to_string());
     for i in 0..30 {
-        ppk.push(format!("RSA4096PRIVATELINE{i:02}SECRETBYTESABCDEF0123456789"));
+        ppk.push(format!(
+            "RSA4096PRIVATELINE{i:02}SECRETBYTESABCDEF0123456789"
+        ));
     }
-    ppk.push("Private-MAC: deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567".to_string());
+    ppk.push(
+        "Private-MAC: deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567".to_string(),
+    );
     let ppk_str = ppk.join("\n");
     let ppk_out = enforce_outbound_redaction(&ppk_str);
     assert!(!ppk_out.contains("RSA4096PRIVATELINE29"));
@@ -1314,7 +1318,12 @@ fn adversarial_secret_firewall_bypasses_and_format_regressions() {
 
     // 3. 5-segment JWE + JSON-quoted credentials + Azure email-username DB URI + Discord v10
     let jwe = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..Z0hJSkxNTk9Q.U2VjcmV0UGF5bG9hZENpcGhlcnRleHQ.VGFnMTIzNDU2Nzg5MA";
-    let azure_db = ["POSTGRES://admin@srv:", "P@ss99Prod!", "@srv.postgres.database.azure.com:5432/db"].concat();
+    let azure_db = [
+        "POSTGRES://admin@srv:",
+        "P@ss99Prod!",
+        "@srv.postgres.database.azure.com:5432/db",
+    ]
+    .concat();
     let json_obj = format!(
         "{{\"Authorization\":\"Bearer {}\",\"MISTRAL_API_KEY\":\"{}\",\"jwe\":\"{jwe}\",\"db\":\"{azure_db}\"}}",
         "opaqueJsonToken_1234567890abcdef",
@@ -1327,23 +1336,34 @@ fn adversarial_secret_firewall_bypasses_and_format_regressions() {
         "U2VjcmV0UGF5bG9hZENpcGhlcnRleHQ",
         "P@ss99Prod!",
     ] {
-        assert!(!json_out.contains(leaked), "leaked '{leaked}' in {json_out}");
+        assert!(
+            !json_out.contains(leaked),
+            "leaked '{leaked}' in {json_out}"
+        );
     }
     assert!(scan_secrets(&json_out).is_empty());
 
     // 4. Stealth Unicode (U+00AD Soft Hyphen, U+061C ALM, U+2060 Word Joiner) + UPPERCASE BIP-39 + 4-backslash / SMB paths
-    let stealth_secret = ["sk", "-proj-\u{00AD}A9xK2m\u{061C}P7qR4t\u{2060}V8wZ1bN5cM3jH6gF0dS2L8pQ"].concat();
+    let stealth_secret = [
+        "sk",
+        "-proj-\u{00AD}A9xK2m\u{061C}P7qR4t\u{2060}V8wZ1bN5cM3jH6gF0dS2L8pQ",
+    ]
+    .concat();
     assert!(!scan_secrets(&stealth_secret).is_empty());
     assert!(scan_secrets(&enforce_outbound_redaction(&stealth_secret)).is_empty());
 
-    let upper_bip39 = "ABANDON ABILITY ABLE ABOUT ABOVE ABSENT ABSORB ABSTRACT ABSURD ABUSE ACCESS ACCIDENT";
+    let upper_bip39 =
+        "ABANDON ABILITY ABLE ABOUT ABOVE ABSENT ABSORB ABSTRACT ABSURD ABUSE ACCESS ACCIDENT";
     assert!(!scan_secrets(upper_bip39).is_empty());
     assert!(scan_secrets(&enforce_outbound_redaction(upper_bip39)).is_empty());
 
     let quad_and_smb = r#"{"p":"C:\\\\Users\\\\John Smith\\\\.env","unc":"\\\\SRV01\\C$\\Users\\Jane Doe\\Desktop\\a.txt"}"#;
     let path_out = enforce_outbound_redaction(quad_and_smb);
     for name in ["John", "Smith", "Jane", "Doe"] {
-        assert!(!path_out.contains(name), "username '{name}' leaked: {path_out}");
+        assert!(
+            !path_out.contains(name),
+            "username '{name}' leaked: {path_out}"
+        );
     }
 }
 
@@ -1506,3 +1526,311 @@ fn deterministic_fuzz_mcp_and_redaction_boundaries_never_panic() {
         assert!(Vault::open_with_raw_key(fuzz_dir.path(), [0x88; 32]).is_err());
     }
 }
+
+#[test]
+fn stage3_redteam_unicode_homoglyphs_tags_and_dashes_cannot_bypass_firewall() {
+    // 1. Unicode Tag characters (U+E0020) and Variation Selector Supplement (U+E0100) smuggling
+    let key_body = "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ";
+    for stealth in ['\u{E0020}', '\u{E0100}', '\u{180B}', '\u{206A}', '\u{0000}'] {
+        let smuggled = format!("sk-proj-{stealth}{key_body}");
+        assert!(
+            !scan_secrets(&smuggled).is_empty(),
+            "stealth U+{:04X} bypassed scan_secrets",
+            stealth as u32
+        );
+        let scrubbed = enforce_outbound_redaction(&smuggled);
+        assert!(
+            !scrubbed.contains(key_body) && scan_secrets(&scrubbed).is_empty(),
+            "stealth U+{:04X} leaked secret: {scrubbed:?}",
+            stealth as u32
+        );
+    }
+
+    // 2. Cyrillic / Greek confusable homoglyphs, fullwidth ASCII, and Unicode dashes
+    let homoglyph_cases: Vec<(&str, String)> = vec![
+        (
+            "cyrillic_aws_key",
+            ["\u{0410}KIA", "IOSFODNN7REALKEY"].concat(),
+        ),
+        (
+            "cyrillic_openai_proj",
+            ["\u{0455}k-\u{0440}roj-", key_body].concat(),
+        ),
+        (
+            "cyrillic_github_pat",
+            ["gh\u{0440}_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].concat(),
+        ),
+        (
+            "unicode_hyphen_openai",
+            ["sk\u{2010}proj\u{2011}", key_body].concat(),
+        ),
+        (
+            "fullwidth_openai_key",
+            "\u{FF53}\u{FF4B}\u{FF0D}\u{FF50}\u{FF52}\u{FF4F}\u{FF4A}\u{FF0D}A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ".to_string(),
+        ),
+        (
+            "cyrillic_db_uri",
+            ["p\u{043E}stgres://admin:", "Sup3rS3cr3t99!", "@db.internal:5432/prod"].concat(),
+        ),
+        (
+            "cyrillic_bearer_header",
+            ["\u{0410}uthorization: Bearer ", "opaqueHomoglyphToken_9876543210"].concat(),
+        ),
+        (
+            "unicode_dash_credit_card",
+            "4532\u{2011}0151\u{2011}1283\u{2011}0366".to_string(),
+        ),
+        (
+            "narrow_nbsp_credit_card",
+            "4532\u{202F}0151\u{202F}1283\u{202F}0366".to_string(),
+        ),
+        (
+            "fullwidth_credit_card",
+            "\u{FF14}\u{FF15}\u{FF13}\u{FF12}\u{FF0D}\u{FF10}\u{FF11}\u{FF15}\u{FF11}\u{FF0D}\u{FF11}\u{FF12}\u{FF18}\u{FF13}\u{FF0D}\u{FF10}\u{FF13}\u{FF16}\u{FF16}".to_string(),
+        ),
+        (
+            "unicode_dash_otp",
+            "482\u{2013}910".to_string(),
+        ),
+    ];
+
+    for (label, sample) in homoglyph_cases {
+        let hits = scan_secrets(&sample);
+        assert!(
+            !hits.is_empty(),
+            "homoglyph/fullwidth case '{label}' bypassed scan_secrets: {sample:?}"
+        );
+        let scrubbed = enforce_outbound_redaction(&sample);
+        assert!(
+            scan_secrets(&scrubbed).is_empty(),
+            "homoglyph/fullwidth case '{label}' left residual secret: {scrubbed:?}"
+        );
+        assert_ne!(
+            scrubbed, sample,
+            "homoglyph/fullwidth case '{label}' was not redacted"
+        );
+    }
+
+    // 3. Homoglyph / stealth-char user paths must still scrub usernames
+    let tricky_homoglyph_paths = [
+        "C:\\Us\u{200D}ers\\alice\\secret.env",
+        "C:\\Us\u{FE0F}ers\\bob\\secret.env",
+        "C:\\Us\u{E0020}ers\\charlie\\secret.env",
+        "\u{0421}:\\Us\u{0435}rs\\dana\\secret.env",
+    ];
+    for (p, user) in tricky_homoglyph_paths
+        .iter()
+        .zip(["alice", "bob", "charlie", "dana"])
+    {
+        let out = enforce_outbound_redaction(p);
+        assert!(
+            !out.contains(user),
+            "homoglyph/stealth path leaked username '{user}': {out:?}"
+        );
+    }
+}
+
+#[test]
+fn stage3_redteam_double_encoded_json_split_tokens_and_url_brackets_cannot_bypass() {
+    // 1. Multiline JSON-escaped `\n` / `\r` / `\t` directly preceding secrets (breaks naive `\b`)
+    let oai = ["sk", "-proj-", "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"].concat();
+    let ghp = ["ghp", "_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].concat();
+    let aws = ["AKIA", "IOSFODNN7REALKEY"].concat();
+    let db_pw = "Sup3rS3cr3t99!";
+    let json_multiline = format!(
+        r#"{{"note":"Tokens:\n{oai}\r\n{ghp}\t{aws}\npostgres://admin:{db_pw}@db.internal:5432/prod\n4532-0151-1283-0366"}}"#
+    );
+    let ml_hits = scan_secrets(&json_multiline);
+    assert!(
+        ml_hits.len() >= 5,
+        "expected >=5 matches across JSON \\n/\\t-prefixed secrets, got {ml_hits:?}"
+    );
+    let ml_out = enforce_outbound_redaction(&json_multiline);
+    for leaked in [&oai, &ghp, &aws, &db_pw.to_string(), &"4532-0151-1283-0366".to_string()] {
+        assert!(
+            !ml_out.contains(leaked.as_str()),
+            "JSON \\n-prefixed secret '{leaked}' leaked: {ml_out}"
+        );
+    }
+    assert!(scan_secrets(&ml_out).is_empty());
+
+    // 2. Double-encoded JSON (`\\\"` quotes, `\\n` PEM/PuTTY, Go `\u0026` Azure SAS, `\u002d`/`\u005f` tokens, `\/` Azure ConnStr & DB URI, JSON `"otp"`)
+    let dbl_mistral = r#"{\\\"MISTRAL_API_KEY\\\": \\\"ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2\\\"}"#;
+    let go_sas = concat!(
+        r#"{"url":"https://acct.blob.core.windows.net/b?sv=2024-11-04\u0026ss=bfqt\u0026sp=r\u0026sig="#,
+        "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789%2B%3D",
+        r#""}"#
+    );
+    let unicode_esc_oai = r#"{"k":"sk\u002dproj\u002dA9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"}"#;
+    let json_zwsp_oai = r#"{"k":"sk-proj-\u200bA9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"}"#;
+    let json_homoglyph_aws = r#"{"aws":"\u0410KIAIOSFODNN7REALKEY"}"#;
+    let json_dash_oai = r#"{"k":"sk\u2010proj\u2010A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"}"#;
+    let slash_esc_azure =
+        r"AccountKey=AbCdEfGhIjKlMnOpQrSt\/UvWxYz0123456789AbCdEfGhIjKlMnOpQrSt==";
+    let slash_esc_db = r"postgres:\/\/dbadmin:Sup3rS3cr3t99!@db.internal:5432\/prod";
+    let dbl_esc_pem = [
+        "-----BEGIN RSA ",
+        r"PRIVATE KEY-----\\nMIIEpAIBAAKCAQEAsecretDoubleEscapedPemTail99==",
+    ]
+    .concat();
+    let json_otp = r#"{"otp": "482910"}"#;
+
+    for (label, sample, needle) in [
+        ("dbl_mistral", dbl_mistral, "ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2"),
+        ("go_sas", go_sas, "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+        ("unicode_esc_oai", unicode_esc_oai, "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"),
+        ("json_zwsp_oai", json_zwsp_oai, "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"),
+        ("json_homoglyph_aws", json_homoglyph_aws, "IOSFODNN7REALKEY"),
+        ("json_dash_oai", json_dash_oai, "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"),
+        ("slash_esc_azure", slash_esc_azure, "UvWxYz0123456789"),
+        ("slash_esc_db", slash_esc_db, "Sup3rS3cr3t99!"),
+        ("dbl_esc_pem", dbl_esc_pem.as_str(), "secretDoubleEscapedPemTail99"),
+        ("json_otp", json_otp, "482910"),
+    ] {
+        assert!(
+            !scan_secrets(sample).is_empty(),
+            "double-encoded/escaped case '{label}' bypassed scan_secrets"
+        );
+        let out = enforce_outbound_redaction(sample);
+        assert!(
+            !out.contains(needle) && scan_secrets(&out).is_empty(),
+            "double-encoded/escaped case '{label}' leaked '{needle}': {out}"
+        );
+    }
+
+    // 3. Split tokens: underscore-adjacent, shell line-continuation `\<newline>`, blank-line/JSON/hyphen/trailing-word BIP-39
+    let underscore_adj = format!("prod_{ghp}_backup and key_{oai} and {aws}_prod");
+    let ua_out = enforce_outbound_redaction(&underscore_adj);
+    assert!(!ua_out.contains("A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"));
+    assert!(!ua_out.contains("A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"));
+    assert!(!ua_out.contains("IOSFODNN7REALKEY"));
+
+    let shell_split = "sk-proj-A9xK2mP7qR4tV8wZ1b\\\nN5cM3jH6gF0dS2L8pQ";
+    assert!(
+        !scan_secrets(shell_split).is_empty(),
+        "shell line-continuation split token bypassed scan_secrets"
+    );
+    assert!(!enforce_outbound_redaction(shell_split).contains("N5cM3jH6gF0dS2L8pQ"));
+
+    let bip39_bypasses = [
+        "abandon ability able about\n\nabove absent absorb abstract\n\nabsurd abuse access accident",
+        r#"abandon\nability\nable\nabout\nabove\nabsent\nabsorb\nabstract\nabsurd\nabuse\naccess\naccident"#,
+        "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident",
+        "abandon ability able about above absent absorb abstract absurd abuse access accident wallet",
+    ];
+    for sample in bip39_bypasses {
+        assert!(
+            scan_secrets(sample)
+                .iter()
+                .any(|m| m.rule_id == "BIP39_SEED_PHRASE"),
+            "BIP-39 bypass missed: {sample:?}"
+        );
+        assert!(scan_secrets(&enforce_outbound_redaction(sample)).is_empty());
+    }
+
+    // 4. Triple-escaped JSON paths, JSON `\u005c` paths, and URL tracking cleanup with `[USER]` & IPv6 `[::1]`
+    let triple_json_path = r#"{"p":"C:\\\\\\\\Users\\\\\\\\alice\\\\\\\\secret.env","u":"C:\u005cUsers\u005cbob\u005c.env","u2":"C:\\\u0055sers\\carol\\a.env"}"#;
+    let tp_out = enforce_outbound_redaction(triple_json_path);
+    assert!(!tp_out.contains("alice"), "triple-escaped path leaked alice: {tp_out}");
+    assert!(!tp_out.contains("bob"), "unicode-escaped path leaked bob: {tp_out}");
+    assert!(!tp_out.contains("carol"), "unicode-escaped Users prefix leaked carol: {tp_out}");
+
+    let url_with_user_path = "https://example.com/err?file=C:/Users/alice/app.rs&utm_source=ci&id=42";
+    let uwup_out = enforce_outbound_redaction(url_with_user_path);
+    assert!(!uwup_out.contains("alice"), "URL path leaked alice: {uwup_out}");
+    assert!(!uwup_out.contains("utm_source"), "URL tracking leaked after [USER]: {uwup_out}");
+    assert!(uwup_out.contains("id=42"));
+
+    let ipv6_auth_url = "https://deploy:Hunt3r2Prod!@[::1]:8080/api?utm_source=ci&id=7";
+    let ipv6_out = enforce_outbound_redaction(ipv6_auth_url);
+    assert!(!ipv6_out.contains("Hunt3r2Prod!"), "IPv6 auth pw leaked: {ipv6_out}");
+    assert!(!ipv6_out.contains("utm_source"), "IPv6 URL tracking leaked after @[::1]: {ipv6_out}");
+    assert!(ipv6_out.contains("id=7"));
+
+    let stealth_scheme_url = "htt\u{200D}ps://ex\u{E0020}ample.com/docs?utm_source=x&id=9";
+    assert_eq!(
+        clean_tracking_urls(stealth_scheme_url),
+        "https://example.com/docs?id=9"
+    );
+}
+
+#[test]
+fn stage3_redteam_mcp_header_smuggling_whitespace_terminator_and_prealloc_dos() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut vault = Vault::open_with_raw_key(dir.path(), [0x5A; 32]).expect("vault");
+
+    // 1. First-line space-before-colon Content-Length smuggling must FAIL immediately, NOT execute smuggled body!
+    let smuggled =
+        b"Content-Length : 43\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec();
+    let mut out = Vec::new();
+    let res = process_mcp_stream(&mut vault, Cursor::new(smuggled), &mut out);
+    assert!(
+        res.is_err(),
+        "First-line 'Content-Length :' smuggling must be rejected as framing error, got out={:?}",
+        String::from_utf8_lossy(&out)
+    );
+    assert!(out.is_empty());
+
+    // 2. Leading whitespace before Content-Length on line 1 must be rejected (no smuggling)
+    let leading_ws =
+        b"  Content-Length: 43\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec();
+    let mut out2 = Vec::new();
+    assert!(
+        process_mcp_stream(&mut vault, Cursor::new(leading_ws), &mut out2).is_err(),
+        "Leading whitespace before Content-Length must be rejected"
+    );
+
+    // 3. Whitespace-only line inside header block must NOT terminate headers
+    let ws_term = b"Content-Length: 42\r\n   \r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".to_vec();
+    let mut out3 = Vec::new();
+    assert!(
+        process_mcp_stream(&mut vault, Cursor::new(ws_term), &mut out3).is_err(),
+        "Whitespace-only line must be rejected as malformed header, not header terminator"
+    );
+
+    // 4. Malformed UTF-8 in frame body must return clean Err without panic
+    let bad_utf8 = b"Content-Length: 4\r\n\r\n\xFF\xFE\xFD\xFC".to_vec();
+    let mut out4 = Vec::new();
+    assert!(process_mcp_stream(&mut vault, Cursor::new(bad_utf8), &mut out4).is_err());
+
+    // 5. Truncated 16 MiB Content-Length frame must fail cleanly on EOF without allocating 16 MiB
+    let truncated_16m = format!("Content-Length: {}\r\n\r\n{{", MAX_MCP_FRAME_BYTES);
+    let mut out5 = Vec::new();
+    assert!(process_mcp_stream(
+        &mut vault,
+        Cursor::new(truncated_16m.into_bytes()),
+        &mut out5
+    )
+    .is_err());
+
+    // 6. Double-encoded JSON secret inside MCP tool call MUST never cross stdio
+    let dbl_req = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {
+            "name": "sanitize_text_for_ai",
+            "arguments": {
+                "text": r#"{\\\"MISTRAL_API_KEY\\\": \\\"ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2\\\"}\nTokens:\nskp\u002dnone\nsk-proj-A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"#
+            }
+        }
+    })
+    .to_string();
+    let mut out6 = Vec::new();
+    process_mcp_stream(
+        &mut vault,
+        Cursor::new(format!("{dbl_req}\n").into_bytes()),
+        &mut out6,
+    )
+    .expect("mcp double-encoded call");
+    let out6_str = String::from_utf8(out6).expect("utf8");
+    assert!(
+        !out6_str.contains("ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2"),
+        "double-encoded MISTRAL key leaked over MCP: {out6_str}"
+    );
+    assert!(
+        !out6_str.contains("A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"),
+        "\\n-prefixed OpenAI key leaked over MCP: {out6_str}"
+    );
+}
+

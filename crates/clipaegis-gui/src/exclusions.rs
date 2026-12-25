@@ -1,8 +1,9 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clipaegis_guard::EXCLUDED_PROCESS_NAMES;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ const MAX_PROCESS_NAME_LEN: usize = 120;
 const MAX_EXCLUSIONS_FILE_BYTES: u64 = 256 * 1024;
 const ERROR_ACCESS_DENIED_RAW: i32 = 5;
 const ERROR_SHARING_VIOLATION_RAW: i32 = 32;
+static EXCLUSIONS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Validation error returned when adding or normalizing an excluded process name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,15 +184,43 @@ impl ExclusionList {
             .map_err(|e| format!("Failed to serialize excluded processes: {e}"))?;
 
         let target = Self::file_path(data_dir);
-        let tmp = data_dir.join(format!("{EXCLUSIONS_FILENAME}.{}.tmp", std::process::id()));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let mut tmp = PathBuf::new();
+        let mut staged_file = None;
+        for _ in 0..8u32 {
+            let seq = EXCLUSIONS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = data_dir.join(format!(
+                "{EXCLUSIONS_FILENAME}.{}.{seq}.{nonce:08x}.tmp",
+                std::process::id()
+            ));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    tmp = candidate;
+                    staged_file = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Failed to stage excluded processes file: {e}")),
+            }
+        }
+        let mut file = staged_file.ok_or_else(|| {
+            "Failed to stage excluded processes file: temporary name collision".to_owned()
+        })?;
 
-        {
-            let mut file = File::create(&tmp)
-                .map_err(|e| format!("Failed to stage excluded processes file: {e}"))?;
-            file.write_all(&bytes)
-                .map_err(|e| format!("Failed to write excluded processes file: {e}"))?;
-            file.sync_all()
-                .map_err(|e| format!("Failed to flush excluded processes file: {e}"))?;
+        let write_res = file
+            .write_all(&bytes)
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed to write excluded processes file: {e}"));
         }
 
         let mut last_err = None;

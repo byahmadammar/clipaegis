@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -112,6 +112,7 @@ pub struct ClipAegisApp {
     secret_alert: Option<ActiveSecretAlert>,
     toast: Option<ToastNotice>,
     textures: HashMap<String, TextureHandle>,
+    failed_textures: HashSet<String>,
     scrubbable_cache: HashMap<String, (String, bool)>,
     inspector_cache: Option<CachedInspectorDiff>,
     listener_rx: Option<Receiver<WinEvent>>,
@@ -119,6 +120,17 @@ pub struct ClipAegisApp {
     last_external_hwnd: Option<isize>,
     capture: Option<DemoCaptureController>,
     capture_slot: Option<Arc<Mutex<CaptureResultSlot>>>,
+}
+
+impl Drop for ClipAegisApp {
+    fn drop(&mut self) {
+        self.search_query.zeroize();
+        self.exclusion_input.zeroize();
+        self.inspector_cache = None;
+        self.scrubbable_cache.clear();
+        self.textures.clear();
+        self.failed_textures.clear();
+    }
 }
 
 impl ClipAegisApp {
@@ -155,6 +167,7 @@ impl ClipAegisApp {
             secret_alert: None,
             toast: None,
             textures: HashMap::new(),
+            failed_textures: HashSet::new(),
             scrubbable_cache: HashMap::new(),
             inspector_cache: None,
             listener_rx,
@@ -197,6 +210,7 @@ impl ClipAegisApp {
             }),
             toast: None,
             textures: HashMap::new(),
+            failed_textures: HashSet::new(),
             scrubbable_cache: HashMap::new(),
             inspector_cache: None,
             listener_rx: None,
@@ -387,19 +401,21 @@ impl ClipAegisApp {
         let _ = self.vault.record_blocked_secret();
         let clear_secs = self.vault.config().auto_clear_secrets_secs;
         let active_auto_clear = auto_clear_clipboard && clear_secs > 0;
-        if active_auto_clear {
-            schedule_secret_auto_clear(seq_no, clear_secs);
-        }
         let now = Instant::now();
+        let (clamped_secs, auto_clear_at, expires_at) =
+            compute_secret_alert_deadlines(now, clear_secs, active_auto_clear);
+        if active_auto_clear {
+            schedule_secret_auto_clear(seq_no, clamped_secs);
+        }
         self.secret_alert = Some(ActiveSecretAlert {
             banner: SecretShieldBanner {
                 rule_name,
                 masked_preview,
                 source_app,
-                remaining_secs: clear_secs,
+                remaining_secs: clamped_secs,
             },
-            auto_clear_at: active_auto_clear.then(|| now + Duration::from_secs(clear_secs)),
-            expires_at: Some(now + Duration::from_secs(clear_secs.max(8))),
+            auto_clear_at,
+            expires_at: Some(expires_at),
         });
     }
 
@@ -426,7 +442,7 @@ impl ClipAegisApp {
                 self.show_toast(msg, ACCENT_EMERALD);
             }
             ClipboardSnapshot::Text {
-                text,
+                mut text,
                 source_app,
                 seq_no,
                 exclude_monitor,
@@ -437,6 +453,7 @@ impl ClipAegisApp {
                     .as_deref()
                     .is_some_and(|app| self.exclusions.matches_process(app))
                 {
+                    text.zeroize();
                     let app_name = source_app.as_deref().unwrap_or("Windows");
                     let msg = if self.is_arabic() {
                         format!("تم استبعاد التطبيق ({app_name}) | 0 كتابة على القرص")
@@ -456,6 +473,8 @@ impl ClipAegisApp {
                     can_upload_cloud,
                 ) {
                     FirewallDecision::BlockExcludedSource { reason } => {
+                        let mut blocked_text = text;
+                        blocked_text.zeroize();
                         let msg = if self.is_arabic() {
                             format!("مصدر مستبعد ({reason}) | 0 كتابة على القرص")
                         } else {
@@ -576,8 +595,19 @@ impl ClipAegisApp {
             self.exclusions.matches_process(app)
         }) {
             Ok(Some(mut raw)) if !raw.is_empty() => {
-                let redacted = sanitize_and_redact(&raw);
+                let mut redacted = sanitize_and_redact(&raw);
                 raw.zeroize();
+                if !scan_secrets(&redacted).is_empty() {
+                    redacted.zeroize();
+                    let msg = if ar {
+                        "تم إيقاف اللصق لحماية أسرار لم يتم تنقيحها بالكامل".to_owned()
+                    } else {
+                        "Redacted auto-paste aborted fail-closed: residual secret detected"
+                            .to_owned()
+                    };
+                    self.show_toast(msg, ACCENT_CRIMSON);
+                    return;
+                }
                 let target = self.last_external_hwnd;
                 match restore_focus_and_autopaste(target, &redacted) {
                     Ok(dur) => {
@@ -627,8 +657,11 @@ impl ClipAegisApp {
             Ok(dur) => {
                 let _ = clear_clipboard_now();
                 self.textures.clear();
+                self.failed_textures.clear();
                 self.scrubbable_cache.clear();
                 self.inspector_cache = None;
+                self.search_query.zeroize();
+                self.search_query.clear();
                 self.selected_id = None;
                 self.secret_alert = None;
                 let ms = dur.as_secs_f64() * 1000.0;
@@ -683,7 +716,17 @@ impl ClipAegisApp {
                 }
             }
             ClipAction::PasteRedacted => {
-                let redacted = sanitize_and_redact(&entry.text);
+                let mut redacted = sanitize_and_redact(&entry.text);
+                if !scan_secrets(&redacted).is_empty() {
+                    redacted.zeroize();
+                    let msg = if ar {
+                        "تم إيقاف اللصق لحماية أسرار لم يتم تنقيحها بالكامل".to_owned()
+                    } else {
+                        "Paste redacted aborted fail-closed: residual secret detected".to_owned()
+                    };
+                    self.show_toast(msg, ACCENT_CRIMSON);
+                    return;
+                }
                 match restore_focus_and_autopaste(self.last_external_hwnd, &redacted) {
                     Ok(d) => {
                         let msg = if ar {
@@ -725,6 +768,7 @@ impl ClipAegisApp {
             }
             ClipAction::Delete => {
                 self.textures.remove(&entry.id);
+                self.failed_textures.remove(&entry.id);
                 self.scrubbable_cache.remove(&entry.id);
                 if self
                     .inspector_cache
@@ -949,6 +993,8 @@ impl ClipAegisApp {
     fn prune_entry_caches(&mut self) {
         self.textures
             .retain(|id, _| self.vault.get_by_id(id).is_some());
+        self.failed_textures
+            .retain(|id| self.vault.get_by_id(id).is_some());
         self.scrubbable_cache
             .retain(|id, _| self.vault.get_by_id(id).is_some());
         if self
@@ -1005,20 +1051,55 @@ impl ClipAegisApp {
         ctx: &egui::Context,
         entry: &ClipEntry,
     ) -> Option<TextureHandle> {
+        const MAX_TEXTURE_DIM: u32 = 8192;
+        const MAX_TEXTURE_PIXELS: usize = 16_777_216;
+
         if let Some(handle) = self.textures.get(&entry.id) {
             return Some(handle.clone());
         }
+        if self.failed_textures.contains(&entry.id) {
+            return None;
+        }
         let b64 = entry.image_png_b64.as_ref()?;
-        let png_bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(256 * 1024 * 1024);
+        let Ok(png_bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            self.failed_textures.insert(entry.id.clone());
+            return None;
+        };
+
+        let make_limits = || {
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(MAX_TEXTURE_DIM);
+            limits.max_image_height = Some(MAX_TEXTURE_DIM);
+            limits.max_alloc = Some(256 * 1024 * 1024);
+            limits
+        };
+
+        let mut dim_reader =
+            image::ImageReader::with_format(Cursor::new(&png_bytes), image::ImageFormat::Png);
+        dim_reader.limits(make_limits());
+        let Ok((width, height)) = dim_reader.into_dimensions() else {
+            self.failed_textures.insert(entry.id.clone());
+            return None;
+        };
+        let valid_dims = width > 0
+            && height > 0
+            && width <= MAX_TEXTURE_DIM
+            && height <= MAX_TEXTURE_DIM
+            && (width as usize)
+                .checked_mul(height as usize)
+                .is_some_and(|px| px <= MAX_TEXTURE_PIXELS);
+        if !valid_dims {
+            self.failed_textures.insert(entry.id.clone());
+            return None;
+        }
 
         let mut reader =
             image::ImageReader::with_format(Cursor::new(&png_bytes), image::ImageFormat::Png);
-        reader.limits(limits);
-        let dyn_img = reader.decode().ok()?;
+        reader.limits(make_limits());
+        let Ok(dyn_img) = reader.decode() else {
+            self.failed_textures.insert(entry.id.clone());
+            return None;
+        };
         let rgba = dyn_img.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
@@ -2230,9 +2311,8 @@ impl ClipAegisApp {
                                         }
                                     }
 
-                                    let diff_secs = (Utc::now().timestamp_millis()
-                                        - entry.updated_at_ms)
-                                        / 1000;
+                                    let diff_secs =
+                                        safe_elapsed_secs(Utc::now().timestamp_millis(), entry.updated_at_ms);
                                     let time_tokens = i18n::relative_time_tokens(diff_secs, ar);
                                     render_bidi_muted_tokens(ui, &time_tokens, ar);
                                 });
@@ -2595,9 +2675,7 @@ impl ClipAegisApp {
                                     ACCENT_AMBER,
                                 );
                             }
-                            if entry.text.contains("C:\\Users\\")
-                                && redacted.contains("C:\\Users\\[USER]\\")
-                            {
+                            if !entry.text.contains("[USER]") && redacted.contains("[USER]") {
                                 render_bidi_pill_badge(
                                     ui,
                                     &[s.path_label, "-> [USER]"],
@@ -3146,6 +3224,29 @@ pub(crate) fn is_non_repeat_panic_chord(events: &[egui::Event]) -> bool {
             } if modifiers.ctrl && modifiers.alt
         )
     })
+}
+
+const MAX_UI_AUTO_CLEAR_SECS: u64 = 86_400;
+
+/// Computes bounded, overflow-safe deadlines for the live Secret Shield alert banner so a
+/// crafted `config.json` with `auto_clear_secrets_secs = u64::MAX` can never panic/abort.
+pub(crate) fn compute_secret_alert_deadlines(
+    now: Instant,
+    clear_secs: u64,
+    active_auto_clear: bool,
+) -> (u64, Option<Instant>, Instant) {
+    let clamped_secs = clear_secs.min(MAX_UI_AUTO_CLEAR_SECS);
+    let auto_clear_at = active_auto_clear
+        .then(|| now.checked_add(Duration::from_secs(clamped_secs)).unwrap_or(now));
+    let expires_at = now
+        .checked_add(Duration::from_secs(clamped_secs.max(8)))
+        .unwrap_or(now);
+    (clamped_secs, auto_clear_at, expires_at)
+}
+
+/// Computes elapsed seconds between two millisecond timestamps without signed overflow.
+pub(crate) fn safe_elapsed_secs(now_ms: i64, then_ms: i64) -> i64 {
+    now_ms.saturating_sub(then_ms) / 1000
 }
 
 /// Advances the 2-second double-press confirmation window for `Ctrl+Alt+Backspace`.

@@ -7,6 +7,7 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
+use zeroize::Zeroize;
 
 use crate::OcrOutcome;
 
@@ -119,13 +120,15 @@ fn run_ocr_on_mta_thread(
         .unwrap_or_else(|_| "unknown".to_string());
 
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(64);
-    let (final_w, final_h, final_rgba) = if width > max_dim || height > max_dim {
+    let (final_w, final_h, mut final_rgba) = if width > max_dim || height > max_dim {
         let scale = f64::from(max_dim) / f64::from(width.max(height));
         let new_w = ((f64::from(width) * scale).round() as u32).clamp(1, max_dim);
         let new_h = ((f64::from(height) * scale).round() as u32).clamp(1, max_dim);
         match ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba) {
             Some(buf) => {
                 let resized = image::imageops::resize(&buf, new_w, new_h, FilterType::Triangle);
+                let mut orig_raw = buf.into_raw();
+                orig_raw.zeroize();
                 (new_w, new_h, resized.into_raw())
             }
             None => return unavailable_outcome("Invalid RGBA buffer for OCR resize"),
@@ -135,14 +138,19 @@ fn run_ocr_on_mta_thread(
     };
 
     let Ok(w_i32) = i32::try_from(final_w) else {
+        final_rgba.zeroize();
         return unavailable_outcome("Image width exceeds WinRT SoftwareBitmap bounds");
     };
     let Ok(h_i32) = i32::try_from(final_h) else {
+        final_rgba.zeroize();
         return unavailable_outcome("Image height exceeds WinRT SoftwareBitmap bounds");
     };
 
-    let bgra = rgba_to_premultiplied_bgra(&final_rgba);
-    let Ok(buffer) = CryptographicBuffer::CreateFromByteArray(&bgra) else {
+    let mut bgra = rgba_to_premultiplied_bgra(&final_rgba);
+    final_rgba.zeroize();
+    let buffer_res = CryptographicBuffer::CreateFromByteArray(&bgra);
+    bgra.zeroize();
+    let Ok(buffer) = buffer_res else {
         return unavailable_outcome(FALLBACK_VM_NOTE);
     };
     let Ok(bitmap) = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
