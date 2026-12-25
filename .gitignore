@@ -6,3 +6,5 @@ sandbox_results/
 *.aegis
 *.dpapi
 *.tmp
+
+release_publish_v*/
