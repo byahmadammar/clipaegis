@@ -231,43 +231,54 @@ impl Vault {
 
         let key_path = data_dir.join(MASTER_KEY_FILENAME);
         let vault_path = data_dir.join(VAULT_FILENAME);
-        let vault_exists = vault_path.exists();
+        // Strictly probe vault existence without swallowing PermissionDenied/sharing errors.
+        let vault_exists = probe_file_exists_strict(&vault_path, "vault.aegis")?;
 
-        let (master_key, key_sha256) = if key_path.exists() {
-            let wrapped = read_bounded_file(
-                &key_path,
-                MAX_DPAPI_KEY_BYTES,
-                "master.key.dpapi",
-                VaultError::Dpapi,
-            )?;
-            if wrapped.is_empty() {
+        let (master_key, key_sha256) = match read_bounded_file_opt(
+            &key_path,
+            MAX_DPAPI_KEY_BYTES,
+            "master.key.dpapi",
+            VaultError::Dpapi,
+        )? {
+            Some(wrapped) => {
+                if wrapped.is_empty() {
+                    if vault_exists {
+                        return Err(VaultError::Dpapi(
+                            "master.key.dpapi is empty for an existing vault.aegis container"
+                                .to_string(),
+                        ));
+                    }
+                    generate_and_persist_dpapi_key(&key_path)?
+                } else {
+                    match dpapi::dpapi_unprotect(&wrapped) {
+                        Ok(unwrapped) => (unwrapped, sha256_array(&wrapped)),
+                        Err(err) => {
+                            if vault_exists {
+                                return Err(err);
+                            }
+                            generate_and_persist_dpapi_key(&key_path)?
+                        }
+                    }
+                }
+            }
+            None => {
                 if vault_exists {
                     return Err(VaultError::Dpapi(
-                        "master.key.dpapi is empty for an existing vault.aegis container"
+                        "master.key.dpapi is missing for an existing vault.aegis container"
                             .to_string(),
                     ));
                 }
                 generate_and_persist_dpapi_key(&key_path)?
-            } else {
-                match dpapi::dpapi_unprotect(&wrapped) {
-                    Ok(unwrapped) => (unwrapped, sha256_array(&wrapped)),
-                    Err(err) => {
-                        if vault_exists {
-                            return Err(err);
-                        }
-                        generate_and_persist_dpapi_key(&key_path)?
-                    }
-                }
             }
-        } else if vault_exists {
-            return Err(VaultError::Dpapi(
-                "master.key.dpapi is missing for an existing vault.aegis container".to_string(),
-            ));
-        } else {
-            generate_and_persist_dpapi_key(&key_path)?
         };
 
-        Self::load_initialized(data_dir, KeyMode::Dpapi, false, master_key, Some(key_sha256))
+        Self::load_initialized(
+            data_dir,
+            KeyMode::Dpapi,
+            false,
+            master_key,
+            Some(key_sha256),
+        )
     }
 
     /// Opens an existing DPAPI-backed vault in strictly read-only mode with **zero disk writes**.
@@ -280,21 +291,25 @@ impl Vault {
     ///   execution on a read-only handle.
     pub fn open_readonly(data_dir: &Path) -> Result<Self, VaultError> {
         let config_path = data_dir.join(CONFIG_FILENAME);
-        let config = if config_path.exists() {
-            let raw_cfg = read_bounded_file(
-                &config_path,
-                MAX_CONFIG_FILE_BYTES,
-                "config.json",
-                VaultError::Serialization,
-            )?;
-            serde_json::from_slice::<VaultConfig>(&raw_cfg)
-                .map_err(|e| VaultError::Serialization(format!("invalid config.json: {e}")))?
-        } else {
-            VaultConfig::default()
+        let config = match read_bounded_file_opt(
+            &config_path,
+            MAX_CONFIG_FILE_BYTES,
+            "config.json",
+            VaultError::Serialization,
+        )? {
+            Some(raw_cfg) => serde_json::from_slice::<VaultConfig>(&raw_cfg)
+                .map_err(|e| VaultError::Serialization(format!("invalid config.json: {e}")))?,
+            None => VaultConfig::default(),
         };
 
         let vault_path = data_dir.join(VAULT_FILENAME);
-        if !vault_path.exists() {
+        let Some(blob) = read_bounded_file_opt(
+            &vault_path,
+            MAX_VAULT_FILE_BYTES,
+            "vault.aegis",
+            VaultError::IntegrityTampered,
+        )?
+        else {
             return Ok(Self {
                 data_dir: data_dir.to_path_buf(),
                 key_mode: KeyMode::Dpapi,
@@ -306,21 +321,20 @@ impl Vault {
                 config,
                 last_ts_ms: 0,
             });
-        }
+        };
 
         let key_path = data_dir.join(MASTER_KEY_FILENAME);
-        if !key_path.exists() {
-            return Err(VaultError::Dpapi(
-                "master.key.dpapi is missing for an existing vault.aegis container".to_string(),
-            ));
-        }
-
-        let wrapped = read_bounded_file(
+        let Some(wrapped) = read_bounded_file_opt(
             &key_path,
             MAX_DPAPI_KEY_BYTES,
             "master.key.dpapi",
             VaultError::Dpapi,
-        )?;
+        )?
+        else {
+            return Err(VaultError::Dpapi(
+                "master.key.dpapi is missing for an existing vault.aegis container".to_string(),
+            ));
+        };
         let key_sha256 = sha256_array(&wrapped);
         let unwrapped_key = dpapi::dpapi_unprotect(&wrapped)?;
         if unwrapped_key.iter().all(|&b| b == 0) {
@@ -329,12 +343,6 @@ impl Vault {
             ));
         }
 
-        let blob = read_bounded_file(
-            &vault_path,
-            MAX_VAULT_FILE_BYTES,
-            "vault.aegis",
-            VaultError::IntegrityTampered,
-        )?;
         let plaintext = aead_format::open_vault_payload(&unwrapped_key, &blob)?;
         // Drop and zeroize the unwrapped master key immediately after decrypting.
         drop(unwrapped_key);
@@ -480,11 +488,11 @@ impl Vault {
         self.ensure_writable_or_zeroize_entries()?;
 
         let sha256_hex = sha256_hex_bytes(text.as_bytes());
-        let now_ms = self.next_monotonic_ms();
+        let now_ms = self.peek_next_monotonic_ms();
         let clean_tags = normalize_tags(tags);
 
-        if let Some(existing) = self
-            .entries
+        let mut staged = self.entries.clone();
+        let target_id = if let Some(existing) = staged
             .iter_mut()
             .find(|e| e.sha256_hex == sha256_hex && e.kind != ClipKind::ImageOcr)
         {
@@ -495,38 +503,33 @@ impl Vault {
             }
             existing.sanitized |= sanitized;
             merge_tags(&mut existing.tags, clean_tags);
-            let updated_id = existing.id.clone();
-
-            self.sort_entries();
-            self.enforce_retention();
-            self.save_mut()?;
-            return Ok(self.get_by_id(&updated_id).cloned());
-        }
-
-        let id = self.generate_unique_entry_id()?;
-        let char_count = text.chars().count();
-        let entry = ClipEntry {
-            id: id.clone(),
-            sha256_hex,
-            kind,
-            text,
-            ocr_text: None,
-            image_png_b64: None,
-            image_dims: None,
-            source_app,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-            pinned: false,
-            tags: clean_tags,
-            char_count,
-            sanitized,
+            existing.id.clone()
+        } else {
+            let id = self.generate_unique_entry_id()?;
+            let char_count = text.chars().count();
+            staged.push(ClipEntry {
+                id: id.clone(),
+                sha256_hex,
+                kind,
+                text,
+                ocr_text: None,
+                image_png_b64: None,
+                image_dims: None,
+                source_app,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                pinned: false,
+                tags: clean_tags,
+                char_count,
+                sanitized,
+            });
+            id
         };
 
-        self.entries.push(entry);
-        self.sort_entries();
-        self.enforce_retention();
-        self.save_mut()?;
-        Ok(self.get_by_id(&id).cloned())
+        sort_entries_slice(&mut staged);
+        enforce_retention_vec(&mut staged, self.config.max_unpinned_items);
+        self.commit_staged_entries(staged, Some(now_ms))?;
+        Ok(self.get_by_id(&target_id).cloned())
     }
 
     /// Inserts or deduplicates an image + offline OCR entry into the encrypted vault.
@@ -544,11 +547,11 @@ impl Vault {
         self.ensure_writable_or_zeroize_entries()?;
 
         let sha256_hex = sha256_hex_bytes(png_bytes);
-        let now_ms = self.next_monotonic_ms();
+        let now_ms = self.peek_next_monotonic_ms();
         let clean_tags = normalize_tags(tags);
 
-        if let Some(existing) = self
-            .entries
+        let mut staged = self.entries.clone();
+        let target_id = if let Some(existing) = staged
             .iter_mut()
             .find(|e| e.sha256_hex == sha256_hex && e.kind == ClipKind::ImageOcr)
         {
@@ -562,39 +565,34 @@ impl Vault {
                 existing.ocr_text = Some(ocr_text);
             }
             merge_tags(&mut existing.tags, clean_tags);
-            let updated_id = existing.id.clone();
-
-            self.sort_entries();
-            self.enforce_retention();
-            self.save_mut()?;
-            return Ok(self.get_by_id(&updated_id).cloned());
-        }
-
-        let id = self.generate_unique_entry_id()?;
-        let image_png_b64 = Some(BASE64_STANDARD.encode(png_bytes));
-        let char_count = ocr_text.chars().count();
-        let entry = ClipEntry {
-            id: id.clone(),
-            sha256_hex,
-            kind: ClipKind::ImageOcr,
-            text: ocr_text.clone(),
-            ocr_text: Some(ocr_text),
-            image_png_b64,
-            image_dims: Some(dims),
-            source_app,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-            pinned: false,
-            tags: clean_tags,
-            char_count,
-            sanitized: false,
+            existing.id.clone()
+        } else {
+            let id = self.generate_unique_entry_id()?;
+            let image_png_b64 = Some(BASE64_STANDARD.encode(png_bytes));
+            let char_count = ocr_text.chars().count();
+            staged.push(ClipEntry {
+                id: id.clone(),
+                sha256_hex,
+                kind: ClipKind::ImageOcr,
+                text: ocr_text.clone(),
+                ocr_text: Some(ocr_text),
+                image_png_b64,
+                image_dims: Some(dims),
+                source_app,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                pinned: false,
+                tags: clean_tags,
+                char_count,
+                sanitized: false,
+            });
+            id
         };
 
-        self.entries.push(entry);
-        self.sort_entries();
-        self.enforce_retention();
-        self.save_mut()?;
-        Ok(self.get_by_id(&id).cloned())
+        sort_entries_slice(&mut staged);
+        enforce_retention_vec(&mut staged, self.config.max_unpinned_items);
+        self.commit_staged_entries(staged, Some(now_ms))?;
+        Ok(self.get_by_id(&target_id).cloned())
     }
 
     /// Returns all entries ordered `pinned`-first, then `updated_at_ms` descending.
@@ -616,41 +614,46 @@ impl Vault {
     /// Explicitly sets `pinned` on entry `id`, returning `Ok(true)` if the entry existed.
     pub fn set_pinned(&mut self, id: &str, pinned: bool) -> Result<bool, VaultError> {
         self.ensure_writable_or_zeroize_entries()?;
-        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+        if !self.entries.iter().any(|e| e.id == id) {
             return Ok(false);
-        };
-        entry.pinned = pinned;
-        self.sort_entries();
-        self.enforce_retention();
-        self.save_mut()?;
+        }
+        let mut staged = self.entries.clone();
+        if let Some(entry) = staged.iter_mut().find(|e| e.id == id) {
+            entry.pinned = pinned;
+        }
+        sort_entries_slice(&mut staged);
+        enforce_retention_vec(&mut staged, self.config.max_unpinned_items);
+        self.commit_staged_entries(staged, None)?;
         Ok(true)
     }
 
     /// Toggles `pinned` on entry `id`, returning the new `pinned` state (`Ok(false)` if not found).
     pub fn toggle_pin(&mut self, id: &str) -> Result<bool, VaultError> {
         self.ensure_writable_or_zeroize_entries()?;
-        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
             return Ok(false);
         };
-        entry.pinned = !entry.pinned;
-        let new_state = entry.pinned;
-        self.sort_entries();
-        self.enforce_retention();
-        self.save_mut()?;
+        let mut staged = self.entries.clone();
+        let new_state = !staged[pos].pinned;
+        staged[pos].pinned = new_state;
+        sort_entries_slice(&mut staged);
+        enforce_retention_vec(&mut staged, self.config.max_unpinned_items);
+        self.commit_staged_entries(staged, None)?;
         Ok(new_state)
     }
 
     /// Replaces the tag list on entry `id`, returning `Ok(true)` if the entry existed.
     pub fn set_tags(&mut self, id: &str, tags: Vec<String>) -> Result<bool, VaultError> {
         self.ensure_writable_or_zeroize_entries()?;
-        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
             return Ok(false);
         };
-        for old_tag in &mut entry.tags {
+        let mut staged = self.entries.clone();
+        for old_tag in &mut staged[pos].tags {
             old_tag.zeroize();
         }
-        entry.tags = normalize_tags(tags);
-        self.save_mut()?;
+        staged[pos].tags = normalize_tags(tags);
+        self.commit_staged_entries(staged, None)?;
         Ok(true)
     }
 
@@ -660,9 +663,10 @@ impl Vault {
         let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
             return Ok(false);
         };
-        let mut removed = self.entries.remove(pos);
+        let mut staged = self.entries.clone();
+        let mut removed = staged.remove(pos);
         removed.zeroize_contents();
-        self.save_mut()?;
+        self.commit_staged_entries(staged, None)?;
         Ok(true)
     }
 
@@ -686,8 +690,11 @@ impl Vault {
     /// Enables or disables Incognito Pause mode and persists `config.json` atomically.
     pub fn set_incognito(&mut self, paused: bool) -> Result<(), VaultError> {
         self.ensure_not_read_only()?;
-        self.config.incognito_paused = paused;
-        self.save_config()
+        let mut next_cfg = self.config.clone();
+        next_cfg.incognito_paused = paused;
+        self.save_config_value(&next_cfg)?;
+        self.config = next_cfg;
+        Ok(())
     }
 
     /// Returns whether Incognito Pause mode is currently active.
@@ -698,8 +705,10 @@ impl Vault {
     /// Increments `blocked_secrets_count` in `config.json` without touching `vault.aegis`.
     pub fn record_blocked_secret(&mut self) -> Result<u64, VaultError> {
         self.ensure_not_read_only()?;
-        self.config.blocked_secrets_count = self.config.blocked_secrets_count.saturating_add(1);
-        self.save_config()?;
+        let mut next_cfg = self.config.clone();
+        next_cfg.blocked_secrets_count = next_cfg.blocked_secrets_count.saturating_add(1);
+        self.save_config_value(&next_cfg)?;
+        self.config = next_cfg;
         Ok(self.config.blocked_secrets_count)
     }
 
@@ -711,10 +720,12 @@ impl Vault {
     /// Replaces [`VaultConfig`], enforces any lowered `max_unpinned_items`, and saves atomically.
     pub fn update_config(&mut self, cfg: VaultConfig) -> Result<(), VaultError> {
         self.ensure_not_read_only()?;
+        self.save_config_value(&cfg)?;
+        let new_max = cfg.max_unpinned_items;
         self.config = cfg;
-        self.save_config()?;
-        if self.enforce_retention() {
-            self.save_mut()?;
+        let mut staged = self.entries.clone();
+        if enforce_retention_vec(&mut staged, new_max) {
+            self.commit_staged_entries(staged, None)?;
         }
         Ok(())
     }
@@ -725,9 +736,13 @@ impl Vault {
     /// Refuses to write if the vault is poisoned, if `master_key` is all-zero, or if
     /// `master.key.dpapi` on disk was rotated or deleted by another process.
     pub fn save(&self) -> Result<(), VaultError> {
+        self.save_entries_slice(&self.entries)
+    }
+
+    fn save_entries_slice(&self, entries: &[ClipEntry]) -> Result<(), VaultError> {
         self.verify_save_preconditions()?;
 
-        let json_bytes = serde_json::to_vec(&self.entries)
+        let json_bytes = serde_json::to_vec(entries)
             .map(Zeroizing::new)
             .map_err(|e| VaultError::Serialization(format!("failed serializing entries: {e}")))?;
 
@@ -801,33 +816,31 @@ impl Vault {
         }
 
         let config_path = data_dir.join(CONFIG_FILENAME);
-        let config = if config_path.exists() {
-            let raw_cfg = read_bounded_file(
-                &config_path,
-                MAX_CONFIG_FILE_BYTES,
-                "config.json",
-                VaultError::Serialization,
-            )?;
-            serde_json::from_slice::<VaultConfig>(&raw_cfg)
-                .map_err(|e| VaultError::Serialization(format!("invalid config.json: {e}")))?
-        } else {
-            VaultConfig::default()
+        let config = match read_bounded_file_opt(
+            &config_path,
+            MAX_CONFIG_FILE_BYTES,
+            "config.json",
+            VaultError::Serialization,
+        )? {
+            Some(raw_cfg) => serde_json::from_slice::<VaultConfig>(&raw_cfg)
+                .map_err(|e| VaultError::Serialization(format!("invalid config.json: {e}")))?,
+            None => VaultConfig::default(),
         };
 
         let vault_path = data_dir.join(VAULT_FILENAME);
-        let entries = if vault_path.exists() {
-            let blob = read_bounded_file(
-                &vault_path,
-                MAX_VAULT_FILE_BYTES,
-                "vault.aegis",
-                VaultError::IntegrityTampered,
-            )?;
-            let plaintext = aead_format::open_vault_payload(&master_key, &blob)?;
-            serde_json::from_slice::<Vec<ClipEntry>>(&plaintext).map_err(|e| {
-                VaultError::Serialization(format!("failed deserializing vault entries: {e}"))
-            })?
-        } else {
-            Vec::new()
+        let entries = match read_bounded_file_opt(
+            &vault_path,
+            MAX_VAULT_FILE_BYTES,
+            "vault.aegis",
+            VaultError::IntegrityTampered,
+        )? {
+            Some(blob) => {
+                let plaintext = aead_format::open_vault_payload(&master_key, &blob)?;
+                serde_json::from_slice::<Vec<ClipEntry>>(&plaintext).map_err(|e| {
+                    VaultError::Serialization(format!("failed deserializing vault entries: {e}"))
+                })?
+            }
+            None => Vec::new(),
         };
 
         let last_ts_ms = entries
@@ -892,8 +905,36 @@ impl Vault {
                     "master.key.dpapi SHA-256 anchor missing; refusing stale save".to_string(),
                 ));
             };
-            let disk_wrapped = match fs::read(self.key_path()) {
-                Ok(bytes) => bytes,
+            let disk_wrapped = match File::open(self.key_path()) {
+                Ok(file) => {
+                    if let Ok(meta) = file.metadata() {
+                        if meta.len() > MAX_DPAPI_KEY_BYTES {
+                            self.poison_state
+                                .store(POISON_EXTERNAL_KEY_ROTATION, Ordering::SeqCst);
+                            return Err(VaultError::IntegrityTampered(
+                                "master.key.dpapi replaced with oversized file; refusing stale save"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    let mut buf = Vec::new();
+                    file.take(MAX_DPAPI_KEY_BYTES.saturating_add(1))
+                        .read_to_end(&mut buf)
+                        .map_err(|e| {
+                            VaultError::Io(format!(
+                                "failed reading master.key.dpapi before save: {e}"
+                            ))
+                        })?;
+                    if (buf.len() as u64) > MAX_DPAPI_KEY_BYTES {
+                        self.poison_state
+                            .store(POISON_EXTERNAL_KEY_ROTATION, Ordering::SeqCst);
+                        return Err(VaultError::IntegrityTampered(
+                            "master.key.dpapi replaced with oversized file; refusing stale save"
+                                .to_string(),
+                        ));
+                    }
+                    buf
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     self.poison_state
                         .store(POISON_EXTERNAL_KEY_ROTATION, Ordering::SeqCst);
@@ -939,12 +980,21 @@ impl Vault {
         Ok(())
     }
 
-    fn save_mut(&mut self) -> Result<(), VaultError> {
-        let res = self.save();
+    fn commit_staged_entries(
+        &mut self,
+        staged: Vec<ClipEntry>,
+        next_ts: Option<i64>,
+    ) -> Result<(), VaultError> {
+        let res = self.save_entries_slice(&staged);
         if self.poison_state.load(Ordering::Acquire) != POISON_NONE {
             self.zeroize_entries_in_place();
         }
-        res
+        res?;
+        self.entries = staged;
+        if let Some(ts) = next_ts {
+            self.last_ts_ms = ts;
+        }
+        Ok(())
     }
 
     fn vault_path(&self) -> PathBuf {
@@ -959,13 +1009,13 @@ impl Vault {
         self.data_dir.join(CONFIG_FILENAME)
     }
 
-    fn save_config(&self) -> Result<(), VaultError> {
-        let bytes = serde_json::to_vec_pretty(&self.config)
+    fn save_config_value(&self, cfg: &VaultConfig) -> Result<(), VaultError> {
+        let bytes = serde_json::to_vec_pretty(cfg)
             .map_err(|e| VaultError::Serialization(format!("failed serializing config: {e}")))?;
         fs_atomic::atomic_write_bytes(&self.config_path(), &bytes)
     }
 
-    fn next_monotonic_ms(&mut self) -> i64 {
+    fn peek_next_monotonic_ms(&self) -> i64 {
         let raw = Utc::now().timestamp_millis();
         let max_existing = self
             .entries
@@ -974,38 +1024,15 @@ impl Vault {
             .max()
             .unwrap_or(0)
             .max(self.last_ts_ms);
-        let next = if raw > max_existing {
+        if raw > max_existing {
             raw
         } else {
             max_existing.saturating_add(1)
-        };
-        self.last_ts_ms = next;
-        next
+        }
     }
 
     fn sort_entries(&mut self) {
-        self.entries.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    }
-
-    /// Evicts oldest unpinned entries exceeding `config.max_unpinned_items`.
-    /// Never evicts `pinned` entries. Assumes `self.entries` is already sorted.
-    fn enforce_retention(&mut self) -> bool {
-        let pinned_count = self.entries.iter().take_while(|e| e.pinned).count();
-        let allowed_total = pinned_count.saturating_add(self.config.max_unpinned_items);
-        if self.entries.len() > allowed_total {
-            for evicted in &mut self.entries[allowed_total..] {
-                evicted.zeroize_contents();
-            }
-            self.entries.truncate(allowed_total);
-            return true;
-        }
-        false
+        sort_entries_slice(&mut self.entries);
     }
 
     fn generate_unique_entry_id(&self) -> Result<String, VaultError> {
@@ -1061,14 +1088,50 @@ fn generate_and_persist_dpapi_key(
     Ok((fresh_key, sha))
 }
 
-fn read_bounded_file(
+fn sort_entries_slice(entries: &mut [ClipEntry]) {
+    entries.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+/// Evicts oldest unpinned entries exceeding `max_unpinned_items`.
+/// Never evicts `pinned` entries. Assumes `entries` is already sorted.
+fn enforce_retention_vec(entries: &mut Vec<ClipEntry>, max_unpinned_items: usize) -> bool {
+    let pinned_count = entries.iter().take_while(|e| e.pinned).count();
+    let allowed_total = pinned_count.saturating_add(max_unpinned_items);
+    if entries.len() > allowed_total {
+        for evicted in &mut entries[allowed_total..] {
+            evicted.zeroize_contents();
+        }
+        entries.truncate(allowed_total);
+        return true;
+    }
+    false
+}
+
+fn probe_file_exists_strict(path: &Path, label: &str) -> Result<bool, VaultError> {
+    match File::open(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(VaultError::Io(format!("failed probing {label}: {e}"))),
+    }
+}
+
+fn read_bounded_file_opt(
     path: &Path,
     max_bytes: u64,
     label: &str,
     oversize_err: fn(String) -> VaultError,
-) -> Result<Vec<u8>, VaultError> {
-    let file =
-        File::open(path).map_err(|e| VaultError::Io(format!("failed opening {label}: {e}")))?;
+) -> Result<Option<Vec<u8>>, VaultError> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(VaultError::Io(format!("failed opening {label}: {e}"))),
+    };
     if let Ok(meta) = file.metadata() {
         if meta.len() > max_bytes {
             return Err(oversize_err(format!(
@@ -1087,7 +1150,7 @@ fn read_bounded_file(
             "{label} exceeds maximum safe size ({max_bytes} bytes)"
         )));
     }
-    Ok(buf)
+    Ok(Some(buf))
 }
 
 fn sha256_array(data: &[u8]) -> [u8; 32] {
@@ -1792,5 +1855,163 @@ mod tests {
         super::fs_atomic::secure_zero_overwrite_and_delete_durable(&target)
             .expect("chunked zero overwrite");
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn test_save_rejects_oversized_replaced_dpapi_key_without_unbounded_read() {
+        let dir = tempdir().expect("tempdir");
+        let mut vault = Vault::open(dir.path()).expect("open DPAPI vault");
+        vault
+            .insert_text(
+                "clip before key replacement".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                Vec::new(),
+                false,
+            )
+            .expect("insert");
+
+        fs::write(
+            dir.path().join("master.key.dpapi"),
+            vec![0xBBu8; (super::MAX_DPAPI_KEY_BYTES as usize) + 64],
+        )
+        .expect("replace with oversized key");
+
+        assert!(matches!(
+            vault.save(),
+            Err(VaultError::IntegrityTampered(_))
+        ));
+        assert!(vault.entries().is_empty());
+    }
+
+    #[test]
+    fn stage3_redteam_failed_save_does_not_corrupt_in_memory_entries_or_evict() {
+        let dir = tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x61u8; 32]).expect("open");
+        let cfg = VaultConfig {
+            max_unpinned_items: 1,
+            ..VaultConfig::default()
+        };
+        vault.update_config(cfg).expect("update config");
+        let first = vault
+            .insert_text(
+                "precious original clip".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                Vec::new(),
+                false,
+            )
+            .expect("insert first")
+            .expect("entry");
+        assert_eq!(vault.entries().len(), 1);
+
+        // Lock `vault.aegis` exclusively (simulating AV lock during MoveFileExW replace) so save fails!
+        let vault_path = dir.path().join("vault.aegis");
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&vault_path)
+            .expect("lock vault.aegis");
+
+        let res = vault.insert_text(
+            "second clip whose save fails".to_string(),
+            ClipKind::Text,
+            "Code.exe".to_string(),
+            Vec::new(),
+            false,
+        );
+        assert!(res.is_err(), "insert must fail while vault.aegis is locked");
+        // RAM state MUST remain consistent with disk: original clip must NOT have been evicted/lost!
+        assert_eq!(vault.entries().len(), 1);
+        assert_eq!(vault.entries()[0].id, first.id);
+        assert_eq!(vault.entries()[0].text, "precious original clip");
+
+        let del_res = vault.delete_entry(&first.id);
+        assert!(del_res.is_err(), "delete must fail while vault.aegis is locked");
+        assert_eq!(vault.entries().len(), 1);
+        assert_eq!(vault.entries()[0].text, "precious original clip");
+    }
+
+    #[test]
+    fn stage3_redteam_open_readonly_fails_closed_on_locked_vault_file() {
+        let dir = tempdir().expect("tempdir");
+        {
+            let mut vault = Vault::open(dir.path()).expect("open");
+            vault
+                .insert_text(
+                    "locked clip".to_string(),
+                    ClipKind::Text,
+                    "Code.exe".to_string(),
+                    Vec::new(),
+                    false,
+                )
+                .expect("insert");
+        }
+
+        // Exclusive lock on vault.aegis must NOT cause open_readonly or open to silently treat vault as absent!
+        let vault_path = dir.path().join("vault.aegis");
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&vault_path)
+            .expect("exclusive lock on vault.aegis");
+
+        assert!(
+            Vault::open_readonly(dir.path()).is_err(),
+            "open_readonly must fail closed when vault.aegis is unreadable"
+        );
+        assert!(
+            Vault::open(dir.path()).is_err(),
+            "open must fail closed when vault.aegis is unreadable"
+        );
+    }
+
+    #[test]
+    fn stage3_redteam_atomic_write_cleans_tmp_and_uses_non_clobbering_temp_files() {
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("vault.aegis");
+        // Hold exclusive lock on target so MoveFileExW fails; no .tmp files may remain!
+        fs::write(&target, b"existing").expect("write target");
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&target)
+            .expect("lock target");
+
+        let err = super::fs_atomic::atomic_write_bytes(&target, b"new_data");
+        assert!(err.is_err());
+
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "stray .tmp files leaked: {leftovers:?}");
+    }
+
+    #[test]
+    fn stage3_redteam_zero_overwrite_never_follows_symlink_or_overwrites_target() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, b"DO_NOT_ZERO_ME").expect("write victim");
+
+        let link_path = dir.path().join("master.key.dpapi");
+        if std::os::windows::fs::symlink_file(&victim, &link_path).is_ok() {
+            super::fs_atomic::secure_zero_overwrite_and_delete_durable(&link_path)
+                .expect("delete symlink safely");
+            assert!(!link_path.exists(), "symlink itself must be removed");
+            assert_eq!(
+                fs::read(&victim).expect("read victim"),
+                b"DO_NOT_ZERO_ME",
+                "symlink target must NEVER be overwritten with zeros!"
+            );
+        }
+
+        // Verify tmp_path_for produces randomized non-colliding filenames.
+        let t1 = super::fs_atomic::tmp_path_for(&dir.path().join("vault.aegis"));
+        let t2 = super::fs_atomic::tmp_path_for(&dir.path().join("vault.aegis"));
+        assert_ne!(t1, t2);
+        assert!(t1.to_string_lossy().ends_with(".tmp"));
     }
 }
