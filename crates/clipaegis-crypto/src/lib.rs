@@ -12,8 +12,8 @@ mod fs_atomic;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -32,6 +32,13 @@ pub use aead_format::{
 const VAULT_FILENAME: &str = "vault.aegis";
 const MASTER_KEY_FILENAME: &str = "master.key.dpapi";
 const CONFIG_FILENAME: &str = "config.json";
+
+/// Maximum `vault.aegis` file size accepted before allocation (128 MiB).
+pub const MAX_VAULT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum `master.key.dpapi` blob size accepted before allocation (64 KiB).
+pub const MAX_DPAPI_KEY_BYTES: u64 = 64 * 1024;
+/// Maximum `config.json` file size accepted before allocation (1 MiB).
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 
 const POISON_NONE: u8 = 0;
 const POISON_INCOMPLETE_WIPE: u8 = 1;
@@ -120,6 +127,12 @@ impl ClipEntry {
     }
 }
 
+impl Drop for ClipEntry {
+    fn drop(&mut self) {
+        self.zeroize_contents();
+    }
+}
+
 /// Non-secret vault operational settings stored in `<data_dir>/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -177,6 +190,7 @@ enum KeyMode {
 pub struct Vault {
     data_dir: PathBuf,
     key_mode: KeyMode,
+    read_only: bool,
     master_key: Zeroizing<[u8; 32]>,
     dpapi_key_sha256: Option<[u8; 32]>,
     poison_state: AtomicU8,
@@ -220,8 +234,12 @@ impl Vault {
         let vault_exists = vault_path.exists();
 
         let (master_key, key_sha256) = if key_path.exists() {
-            let wrapped = fs::read(&key_path)
-                .map_err(|e| VaultError::Io(format!("failed reading master.key.dpapi: {e}")))?;
+            let wrapped = read_bounded_file(
+                &key_path,
+                MAX_DPAPI_KEY_BYTES,
+                "master.key.dpapi",
+                VaultError::Dpapi,
+            )?;
             if wrapped.is_empty() {
                 if vault_exists {
                     return Err(VaultError::Dpapi(
@@ -249,7 +267,100 @@ impl Vault {
             generate_and_persist_dpapi_key(&key_path)?
         };
 
-        Self::load_initialized(data_dir, KeyMode::Dpapi, master_key, Some(key_sha256))
+        Self::load_initialized(data_dir, KeyMode::Dpapi, false, master_key, Some(key_sha256))
+    }
+
+    /// Opens an existing DPAPI-backed vault in strictly read-only mode with **zero disk writes**.
+    ///
+    /// - When `vault.aegis` does not exist (e.g. fresh directory or post-Panic-Wipe), returns an
+    ///   empty read-only vault without creating `data_dir` or `master.key.dpapi`.
+    /// - When `vault.aegis` exists, unwraps `master.key.dpapi`, authenticates and decrypts
+    ///   `vault.aegis`, and immediately zeroizes the master key from RAM before returning.
+    /// - All mutating methods (`save`, `insert_*`, `panic_wipe`, `set_incognito`, etc.) refuse
+    ///   execution on a read-only handle.
+    pub fn open_readonly(data_dir: &Path) -> Result<Self, VaultError> {
+        let config_path = data_dir.join(CONFIG_FILENAME);
+        let config = if config_path.exists() {
+            let raw_cfg = read_bounded_file(
+                &config_path,
+                MAX_CONFIG_FILE_BYTES,
+                "config.json",
+                VaultError::Serialization,
+            )?;
+            serde_json::from_slice::<VaultConfig>(&raw_cfg)
+                .map_err(|e| VaultError::Serialization(format!("invalid config.json: {e}")))?
+        } else {
+            VaultConfig::default()
+        };
+
+        let vault_path = data_dir.join(VAULT_FILENAME);
+        if !vault_path.exists() {
+            return Ok(Self {
+                data_dir: data_dir.to_path_buf(),
+                key_mode: KeyMode::Dpapi,
+                read_only: true,
+                master_key: Zeroizing::new([0u8; 32]),
+                dpapi_key_sha256: None,
+                poison_state: AtomicU8::new(POISON_NONE),
+                entries: Vec::new(),
+                config,
+                last_ts_ms: 0,
+            });
+        }
+
+        let key_path = data_dir.join(MASTER_KEY_FILENAME);
+        if !key_path.exists() {
+            return Err(VaultError::Dpapi(
+                "master.key.dpapi is missing for an existing vault.aegis container".to_string(),
+            ));
+        }
+
+        let wrapped = read_bounded_file(
+            &key_path,
+            MAX_DPAPI_KEY_BYTES,
+            "master.key.dpapi",
+            VaultError::Dpapi,
+        )?;
+        let key_sha256 = sha256_array(&wrapped);
+        let unwrapped_key = dpapi::dpapi_unprotect(&wrapped)?;
+        if unwrapped_key.iter().all(|&b| b == 0) {
+            return Err(VaultError::Crypto(
+                "master key must never be all zeros".to_string(),
+            ));
+        }
+
+        let blob = read_bounded_file(
+            &vault_path,
+            MAX_VAULT_FILE_BYTES,
+            "vault.aegis",
+            VaultError::IntegrityTampered,
+        )?;
+        let plaintext = aead_format::open_vault_payload(&unwrapped_key, &blob)?;
+        // Drop and zeroize the unwrapped master key immediately after decrypting.
+        drop(unwrapped_key);
+
+        let entries = serde_json::from_slice::<Vec<ClipEntry>>(&plaintext).map_err(|e| {
+            VaultError::Serialization(format!("failed deserializing vault entries: {e}"))
+        })?;
+        let last_ts_ms = entries
+            .iter()
+            .map(|e| e.updated_at_ms.max(e.created_at_ms))
+            .max()
+            .unwrap_or(0);
+
+        let mut vault = Self {
+            data_dir: data_dir.to_path_buf(),
+            key_mode: KeyMode::Dpapi,
+            read_only: true,
+            master_key: Zeroizing::new([0u8; 32]),
+            dpapi_key_sha256: Some(key_sha256),
+            poison_state: AtomicU8::new(POISON_NONE),
+            entries,
+            config,
+            last_ts_ms,
+        };
+        vault.sort_entries();
+        Ok(vault)
     }
 
     /// Opens (or initializes) an encrypted vault inside `data_dir` using an explicit 256-bit key.
@@ -265,7 +376,7 @@ impl Vault {
         fs::create_dir_all(data_dir)
             .map_err(|e| VaultError::Io(format!("failed creating vault data directory: {e}")))?;
 
-        Self::load_initialized(data_dir, KeyMode::RawKey, master_key, None)
+        Self::load_initialized(data_dir, KeyMode::RawKey, false, master_key, None)
     }
 
     /// Zero-overwrites and deletes `master.key.dpapi`, `vault.aegis`, and `*.tmp` inside
@@ -555,8 +666,26 @@ impl Vault {
         Ok(true)
     }
 
+    /// Returns `true` when this vault handle uses Windows DPAPI master-key wrapping.
+    pub fn is_dpapi_backed(&self) -> bool {
+        self.key_mode == KeyMode::Dpapi
+    }
+
+    /// Returns `true` when this vault handle was opened in read-only mode.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Zeroizes and clears all in-memory clip entries without touching disk.
+    pub fn clear_entries_in_memory(&mut self) {
+        self.zeroize_entries_in_place();
+        self.last_ts_ms = 0;
+        self.dpapi_key_sha256 = None;
+    }
+
     /// Enables or disables Incognito Pause mode and persists `config.json` atomically.
     pub fn set_incognito(&mut self, paused: bool) -> Result<(), VaultError> {
+        self.ensure_not_read_only()?;
         self.config.incognito_paused = paused;
         self.save_config()
     }
@@ -568,6 +697,7 @@ impl Vault {
 
     /// Increments `blocked_secrets_count` in `config.json` without touching `vault.aegis`.
     pub fn record_blocked_secret(&mut self) -> Result<u64, VaultError> {
+        self.ensure_not_read_only()?;
         self.config.blocked_secrets_count = self.config.blocked_secrets_count.saturating_add(1);
         self.save_config()?;
         Ok(self.config.blocked_secrets_count)
@@ -580,6 +710,7 @@ impl Vault {
 
     /// Replaces [`VaultConfig`], enforces any lowered `max_unpinned_items`, and saves atomically.
     pub fn update_config(&mut self, cfg: VaultConfig) -> Result<(), VaultError> {
+        self.ensure_not_read_only()?;
         self.config = cfg;
         self.save_config()?;
         if self.enforce_retention() {
@@ -614,6 +745,7 @@ impl Vault {
     ///    `vault.aegis`, and any `.tmp` staging files, then writes the new wrapped key and
     ///    clears the poison state, returning elapsed [`Duration`].
     pub fn panic_wipe(&mut self) -> Result<Duration, VaultError> {
+        self.ensure_not_read_only()?;
         let started = Instant::now();
 
         let fresh_key = generate_csprng_key()?;
@@ -658,6 +790,7 @@ impl Vault {
     fn load_initialized(
         data_dir: &Path,
         key_mode: KeyMode,
+        read_only: bool,
         master_key: Zeroizing<[u8; 32]>,
         dpapi_key_sha256: Option<[u8; 32]>,
     ) -> Result<Self, VaultError> {
@@ -669,8 +802,12 @@ impl Vault {
 
         let config_path = data_dir.join(CONFIG_FILENAME);
         let config = if config_path.exists() {
-            let raw_cfg = fs::read(&config_path)
-                .map_err(|e| VaultError::Io(format!("failed reading config.json: {e}")))?;
+            let raw_cfg = read_bounded_file(
+                &config_path,
+                MAX_CONFIG_FILE_BYTES,
+                "config.json",
+                VaultError::Serialization,
+            )?;
             serde_json::from_slice::<VaultConfig>(&raw_cfg)
                 .map_err(|e| VaultError::Serialization(format!("invalid config.json: {e}")))?
         } else {
@@ -679,8 +816,12 @@ impl Vault {
 
         let vault_path = data_dir.join(VAULT_FILENAME);
         let entries = if vault_path.exists() {
-            let blob = fs::read(&vault_path)
-                .map_err(|e| VaultError::Io(format!("failed reading vault.aegis: {e}")))?;
+            let blob = read_bounded_file(
+                &vault_path,
+                MAX_VAULT_FILE_BYTES,
+                "vault.aegis",
+                VaultError::IntegrityTampered,
+            )?;
             let plaintext = aead_format::open_vault_payload(&master_key, &blob)?;
             serde_json::from_slice::<Vec<ClipEntry>>(&plaintext).map_err(|e| {
                 VaultError::Serialization(format!("failed deserializing vault entries: {e}"))
@@ -698,6 +839,7 @@ impl Vault {
         let mut vault = Self {
             data_dir: data_dir.to_path_buf(),
             key_mode,
+            read_only,
             master_key,
             dpapi_key_sha256,
             poison_state: AtomicU8::new(POISON_NONE),
@@ -709,7 +851,17 @@ impl Vault {
         Ok(vault)
     }
 
+    fn ensure_not_read_only(&self) -> Result<(), VaultError> {
+        if self.read_only {
+            return Err(VaultError::Io(
+                "vault was opened in read-only mode; writes are disabled".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn verify_save_preconditions(&self) -> Result<(), VaultError> {
+        self.ensure_not_read_only()?;
         match self.poison_state.load(Ordering::Acquire) {
             POISON_INCOMPLETE_WIPE => {
                 return Err(VaultError::Crypto(
@@ -907,6 +1059,35 @@ fn generate_and_persist_dpapi_key(
     let sha = sha256_array(&wrapped);
     fs_atomic::atomic_write_bytes(key_path, &wrapped)?;
     Ok((fresh_key, sha))
+}
+
+fn read_bounded_file(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+    oversize_err: fn(String) -> VaultError,
+) -> Result<Vec<u8>, VaultError> {
+    let file =
+        File::open(path).map_err(|e| VaultError::Io(format!("failed opening {label}: {e}")))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > max_bytes {
+            return Err(oversize_err(format!(
+                "{label} exceeds maximum safe size ({} bytes > {max_bytes} bytes)",
+                meta.len()
+            )));
+        }
+    }
+
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| VaultError::Io(format!("failed reading {label}: {e}")))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(oversize_err(format!(
+            "{label} exceeds maximum safe size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(buf)
 }
 
 fn sha256_array(data: &[u8]) -> [u8; 32] {
@@ -1159,7 +1340,7 @@ mod tests {
                 .expect("insert pinned candidate")
                 .expect("some entry");
             assert!(vault.toggle_pin(&entry.id).expect("pin toggle"));
-            pinned_ids.push(entry.id);
+            pinned_ids.push(entry.id.clone());
         }
 
         // Insert 5 unpinned items; max_unpinned_items = 3 so only newest 3 unpinned survive,
@@ -1529,5 +1710,87 @@ mod tests {
             )
             .expect("insert succeeds after lock release");
         assert_eq!(vault.entries().len(), 2);
+    }
+
+    #[test]
+    fn test_open_readonly_performs_zero_disk_writes_and_blocks_mutations() {
+        let dir = tempdir().expect("tempdir");
+        let missing_subdir = dir.path().join("never_created");
+
+        // Opening a non-existent or empty directory read-only must NOT create any dir or files.
+        let mut ro_empty = Vault::open_readonly(&missing_subdir).expect("open_readonly empty");
+        assert!(ro_empty.is_read_only());
+        assert!(ro_empty.is_dpapi_backed());
+        assert!(ro_empty.entries().is_empty());
+        assert!(!missing_subdir.exists());
+        assert!(ro_empty.save().is_err());
+        assert!(ro_empty.set_incognito(true).is_err());
+        assert!(ro_empty.record_blocked_secret().is_err());
+        assert!(ro_empty.panic_wipe().is_err());
+
+        // Populate a real DPAPI vault, then read it via open_readonly.
+        {
+            let mut rw = Vault::open(dir.path()).expect("open rw");
+            assert!(!rw.is_read_only());
+            assert!(rw.is_dpapi_backed());
+            rw.insert_text(
+                "read-only decrypted note".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                vec!["ro".to_string()],
+                false,
+            )
+            .expect("insert");
+        }
+
+        let mut ro = Vault::open_readonly(dir.path()).expect("open_readonly populated");
+        assert!(ro.is_read_only());
+        assert_eq!(ro.entries().len(), 1);
+        assert_eq!(ro.entries()[0].text, "read-only decrypted note");
+        assert!(ro.save().is_err());
+        ro.clear_entries_in_memory();
+        assert!(ro.entries().is_empty());
+
+        // Raw-key vault reports is_dpapi_backed() == false.
+        let raw_dir = tempdir().expect("raw tempdir");
+        let raw = Vault::open_with_raw_key(raw_dir.path(), [0x44u8; 32]).expect("open raw");
+        assert!(!raw.is_dpapi_backed());
+    }
+
+    #[test]
+    fn test_oversized_dpapi_and_config_files_rejected_before_unbounded_read() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("master.key.dpapi"),
+            vec![0xAAu8; (super::MAX_DPAPI_KEY_BYTES as usize) + 16],
+        )
+        .expect("write oversized dpapi");
+        fs::write(dir.path().join("vault.aegis"), b"CAEGIS01dummy").expect("write vault");
+        assert!(matches!(
+            Vault::open_readonly(dir.path()),
+            Err(VaultError::Dpapi(_))
+        ));
+
+        let cfg_dir = tempdir().expect("cfg tempdir");
+        fs::write(
+            cfg_dir.path().join("config.json"),
+            vec![b' '; (super::MAX_CONFIG_FILE_BYTES as usize) + 16],
+        )
+        .expect("write oversized config");
+        assert!(matches!(
+            Vault::open_readonly(cfg_dir.path()),
+            Err(VaultError::Serialization(_))
+        ));
+    }
+
+    #[test]
+    fn test_chunked_zero_overwrite_wipes_multi_chunk_files_cleanly() {
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("large_blob.dat");
+        // Write > 3 * 64 KiB (200 KiB) so multi-chunk zeroing loop executes multiple iterations.
+        fs::write(&target, vec![0x5Au8; 200 * 1024 + 137]).expect("write test blob");
+        super::fs_atomic::secure_zero_overwrite_and_delete_durable(&target)
+            .expect("chunked zero overwrite");
+        assert!(!target.exists());
     }
 }

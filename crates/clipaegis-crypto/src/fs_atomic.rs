@@ -15,10 +15,11 @@ use crate::VaultError;
 const ERROR_ACCESS_DENIED_CODE: u32 = 5;
 const ERROR_SHARING_VIOLATION_CODE: u32 = 32;
 
-/// Returns `<target>.tmp` without stripping existing extensions (e.g. `vault.aegis.tmp`).
+/// Returns `<target>.<pid>.tmp` without stripping existing extensions
+/// (e.g. `vault.aegis.1234.tmp`), avoiding cross-process temporary file collisions.
 pub(crate) fn tmp_path_for(target: &Path) -> PathBuf {
     let mut os = target.as_os_str().to_os_string();
-    os.push(".tmp");
+    os.push(format!(".{}.tmp", std::process::id()));
     PathBuf::from(os)
 }
 
@@ -121,20 +122,26 @@ pub(crate) fn secure_zero_overwrite_and_delete_durable(path: &Path) -> Result<()
     zero_overwrite_and_delete_impl(path, true)
 }
 
+const ZERO_OVERWRITE_CHUNK_BYTES: usize = 64 * 1024;
+
 fn zero_overwrite_and_delete_impl(path: &Path, durable_sync: bool) -> Result<(), VaultError> {
     match OpenOptions::new().write(true).open(path) {
         Ok(mut file) => {
             let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            let wipe_len = if file_len == 0 {
-                64
-            } else {
-                usize::try_from(file_len)
-                    .unwrap_or(4096)
-                    .min(16 * 1024 * 1024)
-            };
-            let zeros = vec![0u8; wipe_len];
-            file.write_all(&zeros)
-                .map_err(|e| VaultError::Io(format!("failed overwriting file with zeros: {e}")))?;
+            let mut remaining = file_len.max(64);
+            let chunk_len = usize::try_from(remaining)
+                .unwrap_or(ZERO_OVERWRITE_CHUNK_BYTES)
+                .min(ZERO_OVERWRITE_CHUNK_BYTES);
+            let zeros = vec![0u8; chunk_len];
+            while remaining > 0 {
+                let to_write = usize::try_from(remaining)
+                    .unwrap_or(chunk_len)
+                    .min(chunk_len);
+                file.write_all(&zeros[..to_write]).map_err(|e| {
+                    VaultError::Io(format!("failed overwriting file with zeros: {e}"))
+                })?;
+                remaining -= to_write as u64;
+            }
             if durable_sync {
                 file.sync_all()
                     .map_err(|e| VaultError::Io(format!("failed syncing zeroed file: {e}")))?;

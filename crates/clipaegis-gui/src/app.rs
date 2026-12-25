@@ -458,7 +458,7 @@ impl ClipAegisApp {
                             .vault
                             .insert_text(text, kind, source, Vec::new(), false)
                         {
-                            Ok(Some(entry)) => self.selected_id = Some(entry.id),
+                            Ok(Some(entry)) => self.selected_id = Some(entry.id.clone()),
                             Ok(None) => {}
                             Err(err) => self
                                 .show_toast(format!("Vault save blocked: {err}"), ACCENT_CRIMSON),
@@ -517,7 +517,7 @@ impl ClipAegisApp {
                     source,
                     vec!["ocr".to_owned()],
                 ) {
-                    Ok(Some(entry)) => self.selected_id = Some(entry.id),
+                    Ok(Some(entry)) => self.selected_id = Some(entry.id.clone()),
                     Ok(None) => {}
                     Err(err) => {
                         self.show_toast(format!("Vault save blocked: {err}"), ACCENT_CRIMSON);

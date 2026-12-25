@@ -369,10 +369,10 @@ pub fn populate_demo_vault(vault: &mut Vault) -> Result<DemoClipIds, String> {
         .map_err(|e| format!("Demo config update failed: {e}"))?;
 
     Ok(DemoClipIds {
-        rust_id: rust_entry.id,
-        prompt_id: prompt_entry.id,
-        ocr_id: ocr_entry.id,
-        arabic_id: arabic_entry.id,
+        rust_id: rust_entry.id.clone(),
+        prompt_id: prompt_entry.id.clone(),
+        ocr_id: ocr_entry.id.clone(),
+        arabic_id: arabic_entry.id.clone(),
     })
 }
 
