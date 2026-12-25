@@ -4,13 +4,16 @@ use regex::{Captures, Regex};
 
 use crate::scan_secrets;
 
-const TRACKING_PARAM_NAMES: &[&str] = &[
+/// Strictly sorted tracking query parameter names stripped by `clean_tracking_urls`.
+pub(crate) const TRACKING_PARAM_NAMES: &[&str] = &[
     "_hsenc",
     "_hsmi",
     "dclid",
     "fbclid",
+    "gbraid",
     "gclid",
     "igshid",
+    "li_fat_id",
     "mc_cid",
     "mc_eid",
     "mkt_tok",
@@ -19,8 +22,11 @@ const TRACKING_PARAM_NAMES: &[&str] = &[
     "oly_enc_id",
     "ref_src",
     "spm",
+    "srsltid",
+    "ttclid",
     "twclid",
     "vero_id",
+    "wbraid",
     "yclid",
 ];
 
@@ -35,19 +41,36 @@ fn is_tracking_query_param(raw_key: &str) -> bool {
 fn is_url_homograph_zero_width(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200C}'
+            | '\u{200D}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
     )
 }
 
 fn is_trojan_bidi_or_invisible(ch: char) -> bool {
     matches!(
         ch,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{FEFF}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
 fn strip_trojan_bidi_and_zero_width(input: &str) -> String {
-    if !input.chars().any(is_trojan_bidi_or_invisible) {
+    if input.is_ascii() || !input.chars().any(is_trojan_bidi_or_invisible) {
         return input.to_string();
     }
     input
@@ -57,7 +80,7 @@ fn strip_trojan_bidi_and_zero_width(input: &str) -> String {
 }
 
 fn clean_single_url(raw_url: &str) -> String {
-    let had_homographs = raw_url.chars().any(is_url_homograph_zero_width);
+    let had_homographs = !raw_url.is_ascii() && raw_url.chars().any(is_url_homograph_zero_width);
     let dehomographed: String = if had_homographs {
         raw_url
             .chars()
@@ -122,8 +145,35 @@ fn is_url_stop_char(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '{' | '}' | '\\')
 }
 
+fn find_next_http_scheme(haystack: &str) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    if bytes.len() < 7 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + 7 <= bytes.len() {
+        if bytes[i].eq_ignore_ascii_case(&b'h')
+            && bytes[i + 1].eq_ignore_ascii_case(&b't')
+            && bytes[i + 2].eq_ignore_ascii_case(&b't')
+            && bytes[i + 3].eq_ignore_ascii_case(&b'p')
+        {
+            if bytes[i + 4..i + 7] == *b"://" {
+                return Some(i);
+            }
+            if i + 8 <= bytes.len()
+                && bytes[i + 4].eq_ignore_ascii_case(&b's')
+                && bytes[i + 5..i + 8] == *b"://"
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(crate) fn clean_tracking_urls_impl(text: &str) -> String {
-    if !text.contains("http://") && !text.contains("https://") {
+    if find_next_http_scheme(text).is_none() {
         return text.to_string();
     }
 
@@ -132,16 +182,7 @@ pub(crate) fn clean_tracking_urls_impl(text: &str) -> String {
 
     while cursor < text.len() {
         let rest = &text[cursor..];
-        let next_http = rest.find("http://");
-        let next_https = rest.find("https://");
-        let rel_pos = match (next_http, next_https) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-
-        let Some(rel) = rel_pos else {
+        let Some(rel) = find_next_http_scheme(rest) else {
             out.push_str(rest);
             break;
         };
@@ -289,6 +330,11 @@ fn rewrite_user_segment(prefix: &str, user: &str, sep: &str) -> String {
 
     if user.contains(' ') {
         let char_len = user.chars().count();
+        let followed_by_path_sep = matches!(sep, "\\" | "/" | "\\\\" | "\\\\\\\\");
+        if followed_by_path_sep && char_len <= 64 {
+            return format!("{prefix}[USER]{sep}");
+        }
+
         let has_prose_conjunction = user.split(' ').any(|tok| {
             matches!(
                 tok,
@@ -320,93 +366,160 @@ fn rewrite_user_segment(prefix: &str, user: &str, sep: &str) -> String {
     format!("{prefix}[USER]{sep}")
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if h.len() < n {
+        return false;
+    }
+    h.windows(n)
+        .any(|win| win.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
 fn scrub_user_paths(text: &str) -> String {
+    let has_backslash = text.contains('\\');
+    let has_slash = text.contains('/');
+    if !has_backslash && !has_slash {
+        return text.to_string();
+    }
+
+    let has_users = contains_ascii_case_insensitive(text, b"users");
+    let has_unix_hint = has_slash
+        && (has_users
+            || contains_ascii_case_insensitive(text, b"/home/")
+            || contains_ascii_case_insensitive(text, b"/mnt/"));
+
+    if !has_users && !has_unix_hint {
+        return text.to_string();
+    }
+
+    static WIN_QUAD_RE: OnceLock<Regex> = OnceLock::new();
     static WIN_DBL_RE: OnceLock<Regex> = OnceLock::new();
     static WIN_SGL_RE: OnceLock<Regex> = OnceLock::new();
     static WIN_FWD_RE: OnceLock<Regex> = OnceLock::new();
     static UNIX_PATH_RE: OnceLock<Regex> = OnceLock::new();
 
+    let mut current = text.to_string();
+
+    // 0. Double-JSON-escaped Windows quadruple-backslash paths: `C:\\\\Users\\\\<username>`
+    if has_users && current.contains("\\\\\\\\") {
+        let win_quad = WIN_QUAD_RE.get_or_init(|| {
+            Regex::new(
+                r#"(?i)([A-Z]:\\\\\\\\Users\\\\\\\\)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)(\\\\\\\\|\\\\[nrt"']|\\[nrt"']|\r|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)((?:\\\\\\\\)?))"#,
+            )
+            .expect("valid WIN_QUAD_RE")
+        });
+        current = win_quad
+            .replace_all(&current, |caps: &Captures<'_>| {
+                let (user, sep) = if let Some(u) = caps.get(2) {
+                    (u.as_str(), &caps[3])
+                } else {
+                    (&caps[4], &caps[5])
+                };
+                rewrite_user_segment(&caps[1], user, sep)
+            })
+            .into_owned();
+    }
+
     // 1. JSON-escaped Windows double-backslash paths: `C:\\Users\\<username>`
     // Supports space-containing usernames (<= 64 chars) terminated by `\\`, JSON escape,
     // closing quote/delimiter, CR, or end-of-line / end-of-text.
-    let win_dbl = WIN_DBL_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)((?:\\\\\\\\\?\\\\)?[A-Z]:\\\\Users\\\\)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)(\\\\|\\[nrt"']|\r|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)((?:\\\\)?))"#,
-        )
-        .expect("valid WIN_DBL_RE")
-    });
+    if has_users && current.contains("\\\\") {
+        let win_dbl = WIN_DBL_RE.get_or_init(|| {
+            Regex::new(
+                r#"(?i)((?:\\\\\\\\\?\\\\)?[A-Z]:\\\\Users\\\\)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)(\\\\|\\[nrt"']|\r|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)((?:\\\\)?))"#,
+            )
+            .expect("valid WIN_DBL_RE")
+        });
+        current = win_dbl
+            .replace_all(&current, |caps: &Captures<'_>| {
+                let (user, sep) = if let Some(u) = caps.get(2) {
+                    (u.as_str(), &caps[3])
+                } else {
+                    (&caps[4], &caps[5])
+                };
+                rewrite_user_segment(&caps[1], user, sep)
+            })
+            .into_owned();
+    }
 
-    // 2. Standard Windows backslash paths: `C:\Users\<username>` & `\\?\C:\Users\<username>`
-    let win_sgl = WIN_SGL_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)((?:\\\\\?\\)?[A-Z]:\\Users\\)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)([\\/\r]|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)([\\/]?))"#,
-        )
-        .expect("valid WIN_SGL_RE")
-    });
+    // 2. Standard Windows backslash paths (`C:\Users\<username>`, `\\?\C:\Users\<username>`)
+    // and SMB/UNC admin-share paths (`\\HOST\C$\Users\<username>`, `\\HOST\Users\<username>`).
+    if has_users && current.contains('\\') {
+        let win_sgl = WIN_SGL_RE.get_or_init(|| {
+            Regex::new(
+                r#"(?i)((?:\\\\\?\\)?[A-Z]:\\Users\\|\\\\[^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+\\(?:[A-Z]\$\\)?Users\\)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)([\\/\r]|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)([\\/]?))"#,
+            )
+            .expect("valid WIN_SGL_RE")
+        });
+        current = win_sgl
+            .replace_all(&current, |caps: &Captures<'_>| {
+                let (user, raw_sep) = if let Some(u) = caps.get(2) {
+                    (u.as_str(), &caps[3])
+                } else {
+                    (&caps[4], &caps[5])
+                };
+                let trailing = if raw_sep == "/" { "\\" } else { raw_sep };
+                rewrite_user_segment(&caps[1], user, trailing)
+            })
+            .into_owned();
+    }
 
     // 3. Forward-slash Windows paths: `C:/Users/<username>`
-    let win_fwd = WIN_FWD_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)([A-Z]:/Users/)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)([/\r]|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)(/?))"#,
-        )
-        .expect("valid WIN_FWD_RE")
-    });
-
-    // 4. macOS `/Users/<username>`, Linux `/home/<username>`, and WSL `/mnt/<drive>/Users/<username>`
-    // Guarded by leading boundary so URL paths like `https://site.com/home/page` stay untouched.
-    let unix_re = UNIX_PATH_RE.get_or_init(|| {
-        Regex::new(
-            r#"(^|[\s"'`=:\(\[\{<,;]|file://)(/(?:Users|home|mnt/[a-zA-Z]/[Uu]sers)/)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)([/\r]|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)(/?))"#,
-        )
-        .expect("valid UNIX_PATH_RE")
-    });
-
-    let step1 = win_dbl.replace_all(text, |caps: &Captures<'_>| {
-        let (user, sep) = if let Some(u) = caps.get(2) {
-            (u.as_str(), &caps[3])
-        } else {
-            (&caps[4], &caps[5])
-        };
-        rewrite_user_segment(&caps[1], user, sep)
-    });
-
-    let step2 = win_sgl.replace_all(&step1, |caps: &Captures<'_>| {
-        let (user, raw_sep) = if let Some(u) = caps.get(2) {
-            (u.as_str(), &caps[3])
-        } else {
-            (&caps[4], &caps[5])
-        };
-        let trailing = if raw_sep == "/" { "\\" } else { raw_sep };
-        rewrite_user_segment(&caps[1], user, trailing)
-    });
-
-    let step3 = win_fwd.replace_all(&step2, |caps: &Captures<'_>| {
-        let (user, sep) = if let Some(u) = caps.get(2) {
-            (u.as_str(), &caps[3])
-        } else {
-            (&caps[4], &caps[5])
-        };
-        rewrite_user_segment(&caps[1], user, sep)
-    });
-
-    let replace_unix_once = |src: &str| -> String {
-        unix_re
-            .replace_all(src, |caps: &Captures<'_>| {
-                let prefix = format!("{}{}", &caps[1], &caps[2]);
-                let (user, sep) = if let Some(u) = caps.get(3) {
-                    (u.as_str(), &caps[4])
+    if has_users && current.contains('/') {
+        let win_fwd = WIN_FWD_RE.get_or_init(|| {
+            Regex::new(
+                r#"(?i)([A-Z]:/Users/)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)([/\r]|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)(/?))"#,
+            )
+            .expect("valid WIN_FWD_RE")
+        });
+        current = win_fwd
+            .replace_all(&current, |caps: &Captures<'_>| {
+                let (user, sep) = if let Some(u) = caps.get(2) {
+                    (u.as_str(), &caps[3])
                 } else {
-                    (&caps[5], &caps[6])
+                    (&caps[4], &caps[5])
                 };
-                rewrite_user_segment(&prefix, user, sep)
+                rewrite_user_segment(&caps[1], user, sep)
             })
-            .into_owned()
-    };
+            .into_owned();
+    }
 
-    // Run two passes so adjacent delimiter-joined spaced Unix/WSL paths
-    // (e.g. `/home/John Smith,/home/Jane Doe`) both see their leading delimiter.
-    let step4 = replace_unix_once(&step3);
-    replace_unix_once(&step4)
+    // 4. macOS `/Users/<username>` (case-insensitive APFS), Linux `/home/<username>`,
+    // and WSL `/mnt/<drive>/Users/<username>`.
+    // Guarded by leading boundary so URL paths like `https://site.com/home/page` stay untouched.
+    if has_unix_hint {
+        let unix_re = UNIX_PATH_RE.get_or_init(|| {
+            Regex::new(
+                r#"(^|[\s"'`=:\(\[\{<,;]|file://)(/(?:[Uu]sers|home|mnt/[a-zA-Z]/[Uu]sers)/)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)([/\r]|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)(/?))"#,
+            )
+            .expect("valid UNIX_PATH_RE")
+        });
+
+        let replace_unix_once = |src: &str| -> String {
+            unix_re
+                .replace_all(src, |caps: &Captures<'_>| {
+                    let prefix = format!("{}{}", &caps[1], &caps[2]);
+                    let (user, sep) = if let Some(u) = caps.get(3) {
+                        (u.as_str(), &caps[4])
+                    } else {
+                        (&caps[5], &caps[6])
+                    };
+                    rewrite_user_segment(&prefix, user, sep)
+                })
+                .into_owned()
+        };
+
+        // Run two passes so adjacent delimiter-joined spaced Unix/WSL paths
+        // (e.g. `/home/John Smith,/home/Jane Doe`) both see their leading delimiter.
+        let step4 = replace_unix_once(&current);
+        current = replace_unix_once(&step4);
+    }
+
+    current
 }
 
 pub(crate) fn sanitize_and_redact_impl(text: &str) -> String {
@@ -419,21 +532,29 @@ pub(crate) fn sanitize_and_redact_impl(text: &str) -> String {
     let mut working = strip_trojan_bidi_and_zero_width(text);
 
     // Step 2: Redact all matched secret spans on valid UTF-8 char boundaries.
-    let (redacted, _) = redact_secret_spans_once(&working, false);
+    let (redacted, secret_changed) = redact_secret_spans_once(&working, false);
     working = redacted;
 
     // Step 3: Anonymize local user profile paths (`C:\Users\[USER]\`, `/Users/[USER]/`, `/home/[USER]/`).
-    working = scrub_user_paths(&working);
+    let after_paths = scrub_user_paths(&working);
+    let paths_changed = after_paths != working;
+    working = after_paths;
 
     // Step 4: Clean tracking URL parameters & URL zero-width homographs.
-    working = clean_tracking_urls_impl(&working);
+    let after_urls = clean_tracking_urls_impl(&working);
+    let urls_changed = after_urls != working;
+    working = after_urls;
 
     // Step 5: Guarantee post-redaction fixpoint (`scan_secrets(&working).is_empty()`).
-    for _ in 0..2 {
-        let (next, changed) = redact_secret_spans_once(&working, true);
-        working = next;
-        if !changed {
-            break;
+    // If Steps 2-4 left `working` byte-identical to what Step 2 already proved clean, skip the
+    // redundant rescan; otherwise iterate up to 3 bounded passes.
+    if secret_changed || paths_changed || urls_changed {
+        for _ in 0..3 {
+            let (next, changed) = redact_secret_spans_once(&working, true);
+            working = next;
+            if !changed {
+                break;
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{Regex, RegexSet, RegexSetBuilder};
 
 use crate::bip39::scan_bip39_phrases;
 use crate::{DetectorInfo, SecretMatch};
@@ -344,6 +344,7 @@ enum RuleValidator {
     Standard,
     JwtHeader,
     DbUriPassword,
+    PrivateKeyBlock,
 }
 
 struct CompiledRegexRule {
@@ -355,10 +356,24 @@ struct CompiledRegexRule {
     validator: RuleValidator,
 }
 
+struct CompiledRuleSet {
+    /// Pure-literal SIMD/Aho-Corasick prefilter matching guaranteed substrings for
+    /// 61 of the 62 regex rules in a single linear pass (no NFA/PikeVM overhead).
+    prefilter: RegexSet,
+    /// Maps each prefilter pattern index -> index into `rules`.
+    prefilter_to_rule: Vec<usize>,
+    /// Index of `DISCORD_BOT_TOKEN` (no multi-char fixed literal; uses cheap byte guard).
+    discord_bot_rule_idx: Option<usize>,
+    rules: Vec<CompiledRegexRule>,
+}
+
 struct RegexRuleSpec {
     id: &'static str,
     category: &'static str,
     pattern: &'static str,
+    /// Sound necessary-condition literal regexes (ASCII-only, no complex NFA constructs)
+    /// for the single-pass prefilter. Empty means checked via dedicated fast byte guard.
+    prefilter_literals: &'static [&'static str],
     prefer_group_1: bool,
     validator: RuleValidator,
 }
@@ -368,7 +383,8 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "OPENAI_PROJECT_KEY",
         category: "ai_llm",
-        pattern: r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,220}\b",
+        pattern: r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}",
+        prefilter_literals: &["sk-proj-", "sk-svcacct-", "sk-admin-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -376,20 +392,23 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "OPENAI_API_KEY",
         category: "ai_llm",
         pattern: r"\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b|\bsk-[A-Za-z0-9]{32,64}\b",
+        prefilter_literals: &["sk-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "ANTHROPIC_API_KEY",
         category: "ai_llm",
-        pattern: r"\bsk-ant-(?:api\d{2}-|admin\d{2}-)?[A-Za-z0-9_-]{20,180}\b",
+        pattern: r"\bsk-ant-(?:api\d{2}-|admin\d{2}-)?[A-Za-z0-9_-]{20,}",
+        prefilter_literals: &["sk-ant-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "GOOGLE_GEMINI_API_KEY",
         category: "ai_llm",
-        pattern: r"\bAIza[0-9A-Za-z_-]{30,48}\b",
+        pattern: r"\bAIza[0-9A-Za-z_-]{30,64}",
+        prefilter_literals: &["AIza"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -397,6 +416,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "HUGGINGFACE_TOKEN",
         category: "ai_llm",
         pattern: r"\bhf_[A-Za-z0-9]{28,64}\b",
+        prefilter_literals: &["hf_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -404,6 +424,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "OPENROUTER_API_KEY",
         category: "ai_llm",
         pattern: r"\bsk-or-v1-[A-Za-z0-9]{32,96}\b",
+        prefilter_literals: &["sk-or-v1-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -411,6 +432,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "GROQ_API_KEY",
         category: "ai_llm",
         pattern: r"\bgsk_[A-Za-z0-9]{28,80}\b",
+        prefilter_literals: &["gsk_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -418,6 +440,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "PERPLEXITY_API_KEY",
         category: "ai_llm",
         pattern: r"\bpplx-[A-Za-z0-9]{28,80}\b",
+        prefilter_literals: &["pplx-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -425,27 +448,31 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "REPLICATE_API_TOKEN",
         category: "ai_llm",
         pattern: r"\br8_[A-Za-z0-9]{28,64}\b",
+        prefilter_literals: &["r8_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "FIREWORKS_API_KEY",
         category: "ai_llm",
-        pattern: r#"\bfw_[A-Za-z0-9]{24,64}\b|(?i)\bfireworks[_a-z0-9]*(?:api[_-]?)?(?:key|token)\b\s*[:=]\s*["']?([A-Za-z0-9_-]{24,80})["']?"#,
+        pattern: r#"\bfw_[A-Za-z0-9]{24,64}\b|(?i)\bfireworks[_a-z0-9]*(?:api[_-]?)?(?:key|token)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{24,128})["']?"#,
+        prefilter_literals: &["fw_", "(?i-u)fireworks"],
         prefer_group_1: true,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "TOGETHER_API_KEY",
         category: "ai_llm",
-        pattern: r#"\btgp_v1_[A-Za-z0-9_-]{24,80}\b|(?i)\btogether[_a-z0-9]*(?:api[_-]?)?(?:key|token)\b\s*[:=]\s*["']?([A-Za-z0-9_-]{24,80})["']?"#,
+        pattern: r#"\btgp_v1_[A-Za-z0-9_-]{24,}|(?i)\btogether[_a-z0-9]*(?:api[_-]?)?(?:key|token)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{24,128})["']?"#,
+        prefilter_literals: &["tgp_v1_", "(?i-u)together"],
         prefer_group_1: true,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "MISTRAL_API_KEY",
         category: "ai_llm",
-        pattern: r#"(?i)\bmistral[_a-z0-9]*(?:api[_-]?)?(?:key|token)\b\s*[:=]\s*["']?([A-Za-z0-9_-]{24,80})["']?"#,
+        pattern: r#"(?i)\bmistral[_a-z0-9]*(?:api[_-]?)?(?:key|token)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{24,128})["']?"#,
+        prefilter_literals: &["(?i-u)mistral"],
         prefer_group_1: true,
         validator: RuleValidator::Standard,
     },
@@ -454,13 +481,15 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "GITHUB_PAT_CLASSIC",
         category: "git_registry",
         pattern: r"\bghp_[A-Za-z0-9]{30,64}\b",
+        prefilter_literals: &["ghp_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "GITHUB_PAT_FINE_GRAINED",
         category: "git_registry",
-        pattern: r"\bgithub_pat_[A-Za-z0-9_]{30,120}\b",
+        pattern: r"\bgithub_pat_[A-Za-z0-9_]{30,256}\b",
+        prefilter_literals: &["github_pat_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -468,6 +497,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "GITHUB_OAUTH_TOKEN",
         category: "git_registry",
         pattern: r"\bgho_[A-Za-z0-9]{30,64}\b",
+        prefilter_literals: &["gho_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -475,6 +505,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "GITHUB_USER_TO_SERVER_TOKEN",
         category: "git_registry",
         pattern: r"\bghu_[A-Za-z0-9]{30,64}\b",
+        prefilter_literals: &["ghu_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -482,6 +513,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "GITHUB_APP_INSTALLATION_TOKEN",
         category: "git_registry",
         pattern: r"\bghs_[A-Za-z0-9]{30,64}\b",
+        prefilter_literals: &["ghs_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -489,13 +521,15 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "GITHUB_REFRESH_TOKEN",
         category: "git_registry",
         pattern: r"\bghr_[A-Za-z0-9]{30,96}\b",
+        prefilter_literals: &["ghr_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "GITLAB_PAT",
         category: "git_registry",
-        pattern: r"\bglpat-[A-Za-z0-9_.-]{20,64}\b",
+        pattern: r"\bglpat-[A-Za-z0-9_.-]{19,127}[A-Za-z0-9_-]",
+        prefilter_literals: &["glpat-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -503,13 +537,15 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "NPM_ACCESS_TOKEN",
         category: "git_registry",
         pattern: r"\bnpm_[A-Za-z0-9]{30,64}\b",
+        prefilter_literals: &["npm_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "PYPI_API_TOKEN",
         category: "git_registry",
-        pattern: r"\bpypi-[A-Za-z0-9_-]{32,200}\b",
+        pattern: r"\bpypi-[A-Za-z0-9_-]{32,}",
+        prefilter_literals: &["pypi-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -517,20 +553,23 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "CRATES_IO_TOKEN",
         category: "git_registry",
         pattern: r"\bcio[A-Za-z0-9]{30,48}\b",
+        prefilter_literals: &["cio"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "DOCKER_HUB_PAT",
         category: "git_registry",
-        pattern: r"\bdckr_pat_[A-Za-z0-9_-]{24,64}\b",
+        pattern: r"\bdckr_pat_[A-Za-z0-9_-]{24,}",
+        prefilter_literals: &["dckr_pat_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "NUGET_API_KEY",
         category: "git_registry",
-        pattern: r#"\boy2[a-z0-9]{43}\b|(?i)\bnuget[_a-z0-9]*(?:api[_-]?)?(?:key|token)\b\s*[:=]\s*["']?([A-Za-z0-9_-]{24,72})["']?"#,
+        pattern: r#"\boy2[a-z0-9]{43}\b|(?i)\bnuget[_a-z0-9]*(?:api[_-]?)?(?:key|token)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{24,128})["']?"#,
+        prefilter_literals: &["oy2", "(?i-u)nuget"],
         prefer_group_1: true,
         validator: RuleValidator::Standard,
     },
@@ -539,6 +578,10 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "AWS_ACCESS_KEY_ID",
         category: "cloud_infra",
         pattern: r"\b(?:AKIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|APKA|AROA|ASCA|AZCA)[0-9A-Z]{16}\b",
+        prefilter_literals: &[
+            "AKIA", "ABIA", "ACCA", "AGPA", "AIDA", "AIPA", "ANPA", "ANVA", "APKA", "AROA", "ASCA",
+            "AZCA",
+        ],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -546,48 +589,55 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "AWS_TEMP_SESSION_KEY",
         category: "cloud_infra",
         pattern: r"\bASIA[0-9A-Z]{16}\b",
+        prefilter_literals: &["ASIA"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "AWS_SECRET_ACCESS_KEY",
         category: "cloud_infra",
-        pattern: r#"(?i)\baws[_-]?(?:secret[_-]?(?:access[_-]?)?key|session[_-]?token)\b\s*[:=]\s*["']?([A-Za-z0-9/+=]{36,120})["']?"#,
+        pattern: r#"(?i)\baws[_-]?(?:secret[_-]?(?:access[_-]?)?key|session[_-]?token)\b["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{36,})["']?"#,
+        prefilter_literals: &["(?i-u)aws"],
         prefer_group_1: true,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "GCP_OAUTH_TOKEN",
         category: "cloud_infra",
-        pattern: r"\bya29\.[0-9A-Za-z_-]{24,220}\b",
+        pattern: r"\bya29\.[0-9A-Za-z_-]{24,}",
+        prefilter_literals: &[r"ya29\."],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "GCP_SERVICE_ACCOUNT_KEY",
         category: "cloud_infra",
-        pattern: r#""private_key"\s*:\s*"-----BEGIN [A-Z ]*PRIVATE KEY-----[^"]+""#,
+        pattern: r#""private_key"\s*:\s*"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[^"]+""#,
+        prefilter_literals: &["PRIVATE KEY"],
         prefer_group_1: false,
-        validator: RuleValidator::Standard,
+        validator: RuleValidator::PrivateKeyBlock,
     },
     RegexRuleSpec {
         id: "AZURE_SAS_TOKEN",
         category: "cloud_infra",
-        pattern: r#"sv=20\d{2}-\d{2}-\d{2}&[^\s"'<>\\]{3,200}?sig=[A-Za-z0-9%+/=]{24,120}|sig=[A-Za-z0-9%+/=]{24,120}&[^\s"'<>\\]{3,200}?sv=20\d{2}-\d{2}-\d{2}"#,
+        pattern: r#"(?i)sv=20\d{2}-\d{2}-\d{2}&[^\s"'<>\\]{3,1024}?sig=[A-Za-z0-9%+/=]{24,256}|(?i)sig=[A-Za-z0-9%+/=]{24,256}&[^\s"'<>\\]{3,1024}?sv=20\d{2}-\d{2}-\d{2}"#,
+        prefilter_literals: &["(?i-u)sig="],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "AZURE_CONNECTION_STRING",
         category: "cloud_infra",
-        pattern: r"(?i)\b(?:AccountKey|SharedAccessKey)=([A-Za-z0-9+/]{32,100}={0,2})",
+        pattern: r"(?i)\b(?:AccountKey|SharedAccessKey)=([A-Za-z0-9+/]{32,128}={0,2})",
+        prefilter_literals: &["(?i-u)accountkey=", "(?i-u)sharedaccesskey="],
         prefer_group_1: true,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "CLOUDFLARE_API_TOKEN",
         category: "cloud_infra",
-        pattern: r#"(?i)\b(?:cloudflare|cf)[_-]?(?:api[_-]?)?(?:token|key)\b\s*[:=]\s*["']?([A-Za-z0-9_-]{32,64})["']?"#,
+        pattern: r#"(?i)\b(?:cloudflare|cf)[_-]?(?:api[_-]?)?(?:token|key)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{32,128})["']?"#,
+        prefilter_literals: &["(?i-u)cloudflare", "(?i-u)cf_", "(?i-u)cf-", "(?i-u)cfapi", "(?i-u)cftoken", "(?i-u)cfkey"],
         prefer_group_1: true,
         validator: RuleValidator::Standard,
     },
@@ -595,6 +645,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "DIGITALOCEAN_PAT",
         category: "cloud_infra",
         pattern: r"\bdop_v1_[A-Za-z0-9]{32,72}\b",
+        prefilter_literals: &["dop_v1_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -602,6 +653,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "DIGITALOCEAN_OAUTH_TOKEN",
         category: "cloud_infra",
         pattern: r"\bdo[or]_v1_[A-Za-z0-9]{32,72}\b",
+        prefilter_literals: &["doo_v1_", "dor_v1_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -609,13 +661,15 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "SUPABASE_ACCESS_TOKEN",
         category: "cloud_infra",
         pattern: r"\bsbp_(?:v\d+_)?[A-Za-z0-9]{28,72}\b",
+        prefilter_literals: &["sbp_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "HASHICORP_VAULT_TOKEN",
         category: "cloud_infra",
-        pattern: r"\bhv[sb]\.[A-Za-z0-9_-]{24,180}\b",
+        pattern: r"\bhv[sb]\.[A-Za-z0-9_-]{24,}",
+        prefilter_literals: &[r"hvs\.", r"hvb\."],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -623,20 +677,23 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "DATABRICKS_PAT",
         category: "cloud_infra",
         pattern: r"\bdapi[a-fA-F0-9]{28,40}(?:-\d)?\b",
+        prefilter_literals: &["dapi"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "GRAFANA_SERVICE_ACCOUNT_TOKEN",
         category: "cloud_infra",
-        pattern: r"\b(?:glsa_[A-Za-z0-9_]{28,80}|glc_[A-Za-z0-9+/=_-]{32,160})\b",
+        pattern: r"\b(?:glsa_[A-Za-z0-9_]{28,}|glc_[A-Za-z0-9+/=_-]{32,})",
+        prefilter_literals: &["glsa_", "glc_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "VERCEL_NETLIFY_TOKEN",
         category: "cloud_infra",
-        pattern: r#"\bnfp_[A-Za-z0-9]{28,64}\b|(?i)\b(?:vercel|netlify)[_a-z0-9]*(?:auth[_-]?|api[_-]?)?(?:token|key)\b\s*[:=]\s*["']?([A-Za-z0-9_-]{24,80})["']?"#,
+        pattern: r#"\bnfp_[A-Za-z0-9]{28,80}\b|(?i)\b(?:vercel|netlify)[_a-z0-9]*(?:auth[_-]?|api[_-]?)?(?:token|key)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{24,128})["']?"#,
+        prefilter_literals: &["nfp_", "(?i-u)vercel", "(?i-u)netlify"],
         prefer_group_1: true,
         validator: RuleValidator::Standard,
     },
@@ -645,6 +702,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "STRIPE_LIVE_SECRET_KEY",
         category: "payments_saas",
         pattern: r"\bsk_live_[0-9a-zA-Z]{20,120}\b",
+        prefilter_literals: &["sk_live_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -652,6 +710,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "STRIPE_RESTRICTED_KEY",
         category: "payments_saas",
         pattern: r"\brk_live_[0-9a-zA-Z]{20,120}\b",
+        prefilter_literals: &["rk_live_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -659,6 +718,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "STRIPE_WEBHOOK_SECRET",
         category: "payments_saas",
         pattern: r"\bwhsec_[0-9a-zA-Z]{24,96}\b",
+        prefilter_literals: &["whsec_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -666,6 +726,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "SHOPIFY_ACCESS_TOKEN",
         category: "payments_saas",
         pattern: r"\bshp(?:at|ss|ca|pa)_[A-Za-z0-9]{24,56}\b",
+        prefilter_literals: &["shpat_", "shpss_", "shpca_", "shppa_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -673,6 +734,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "SLACK_BOT_TOKEN",
         category: "payments_saas",
         pattern: r"\bxoxb-[0-9A-Za-z-]{24,100}\b",
+        prefilter_literals: &["xoxb-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -680,6 +742,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "SLACK_USER_TOKEN",
         category: "payments_saas",
         pattern: r"\bxoxp-[0-9A-Za-z-]{24,120}\b",
+        prefilter_literals: &["xoxp-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -687,41 +750,47 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "SLACK_APP_TOKEN",
         category: "payments_saas",
         pattern: r"\bxapp-[0-9A-Za-z-]{24,120}\b",
+        prefilter_literals: &["xapp-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "SLACK_WEBHOOK_URL",
         category: "payments_saas",
-        pattern: r"https://hooks\.slack\.com/services/T[A-Za-z0-9_]{6,16}/B[A-Za-z0-9_]{6,16}/[A-Za-z0-9_]{16,48}",
+        pattern: r"(?i)https://hooks\.slack\.com/services/T[A-Za-z0-9_]{6,16}/B[A-Za-z0-9_]{6,16}/[A-Za-z0-9_]{16,64}",
+        prefilter_literals: &[r"(?i-u)hooks\.slack\.com/services/"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "DISCORD_BOT_TOKEN",
         category: "payments_saas",
-        pattern: r"\b[MN][A-Za-z0-9_-]{22,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{26,44}\b",
+        pattern: r"\b[MN][A-Za-z0-9_-]{22,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{26,64}",
+        prefilter_literals: &[],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "DISCORD_WEBHOOK_URL",
         category: "payments_saas",
-        pattern: r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d{14,22}/[A-Za-z0-9_-]{40,100}",
+        pattern: r"(?i)https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api(?:/v\d{1,2})?/webhooks/\d{14,22}/[A-Za-z0-9_-]{40,120}",
+        prefilter_literals: &["(?i-u)webhooks/"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "TELEGRAM_BOT_TOKEN",
         category: "payments_saas",
-        pattern: r"\b\d{8,12}:AA[A-Za-z0-9_-]{30,42}\b",
+        pattern: r"\b\d{8,12}:AA[A-Za-z0-9_-]{30,48}",
+        prefilter_literals: &[":AA"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
     RegexRuleSpec {
         id: "SENDGRID_API_KEY",
         category: "payments_saas",
-        pattern: r"\bSG\.[A-Za-z0-9_-]{16,36}\.[A-Za-z0-9_-]{28,72}\b",
+        pattern: r"\bSG\.[A-Za-z0-9_-]{16,36}\.[A-Za-z0-9_-]{28,80}",
+        prefilter_literals: &[r"SG\."],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -729,6 +798,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "TWILIO_API_KEY",
         category: "payments_saas",
         pattern: r"\bSK[0-9a-fA-F]{32}\b",
+        prefilter_literals: &["SK"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -736,6 +806,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "MAILGUN_API_KEY",
         category: "payments_saas",
         pattern: r"\bkey-[0-9a-fA-F]{32}\b",
+        prefilter_literals: &["key-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -743,6 +814,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "POSTMAN_API_KEY",
         category: "payments_saas",
         pattern: r"\bPMAK-[a-fA-F0-9]{24}-[a-fA-F0-9]{34}\b|\bPMAK-[a-fA-F0-9-]{36,72}\b",
+        prefilter_literals: &["PMAK-"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -750,6 +822,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "LINEAR_API_KEY",
         category: "payments_saas",
         pattern: r"\blin_api_[A-Za-z0-9]{30,60}\b",
+        prefilter_literals: &["lin_api_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -757,6 +830,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         id: "NOTION_API_TOKEN",
         category: "payments_saas",
         pattern: r"\b(?:ntn_[A-Za-z0-9]{32,64}|secret_[A-Za-z0-9]{38,52})\b",
+        prefilter_literals: &["ntn_", "secret_"],
         prefer_group_1: false,
         validator: RuleValidator::Standard,
     },
@@ -764,35 +838,40 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "JWT_TOKEN",
         category: "crypto_auth_pii",
-        pattern: r"\beyJ[A-Za-z0-9_-]{6,240}\.[A-Za-z0-9_-]{6,240}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,240}[A-Za-z0-9_-]*\b",
+        pattern: r"\beyJ[A-Za-z0-9_-]{6,1024}\.(?:[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,})",
+        prefilter_literals: &["eyJ"],
         prefer_group_1: false,
         validator: RuleValidator::JwtHeader,
     },
     RegexRuleSpec {
         id: "PEM_PRIVATE_KEY",
         category: "crypto_auth_pii",
-        pattern: r"(?s)-----BEGIN (?:RSA |EC |DSA |ENCRYPTED |PGP )?PRIVATE KEY-----(?:.*?-----END (?:RSA |EC |DSA |ENCRYPTED |PGP )?PRIVATE KEY-----|[A-Za-z0-9+/=\r\n\t :-]{16,})",
+        pattern: r"(?s)-----BEGIN (?:RSA |EC |DSA |ENCRYPTED |PGP |PKCS8 |ED25519 |X25519 )?PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END (?:RSA |EC |DSA |ENCRYPTED |PGP |PKCS8 |ED25519 |X25519 )?PRIVATE KEY(?: BLOCK)?-----|(?:\\n|[A-Za-z0-9+/=\r\n\t :-]){16,})",
+        prefilter_literals: &["PRIVATE KEY"],
         prefer_group_1: false,
-        validator: RuleValidator::Standard,
+        validator: RuleValidator::PrivateKeyBlock,
     },
     RegexRuleSpec {
         id: "SSH_PUTTY_PRIVATE_KEY",
         category: "crypto_auth_pii",
-        pattern: r"(?s)-----BEGIN OPENSSH PRIVATE KEY-----(?:.*?-----END OPENSSH PRIVATE KEY-----|[A-Za-z0-9+/=\r\n\t :-]{16,})|PuTTY-User-Key-File-[23]:\s*[A-Za-z0-9-]+(?:\r?\n[^\r\n]+){1,24}",
+        pattern: r"(?s)-----BEGIN OPENSSH PRIVATE KEY-----(?:.*?-----END OPENSSH PRIVATE KEY-----|(?:\\n|[A-Za-z0-9+/=\r\n\t :-]){16,})|PuTTY-User-Key-File-[23]:\s*[A-Za-z0-9-]+(?:.*?\r?\nPrivate-MAC:\s*[0-9a-fA-F]+|(?:\r?\n[^\r\n]+){1,80})",
+        prefilter_literals: &["PRIVATE KEY", "PuTTY-User-Key-File-"],
         prefer_group_1: false,
-        validator: RuleValidator::Standard,
+        validator: RuleValidator::PrivateKeyBlock,
     },
     RegexRuleSpec {
         id: "DB_URI_CREDENTIALS",
         category: "crypto_auth_pii",
-        pattern: r#"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://([^/\s:@"'<>\\]*):([^@\s"'<>\\]+)@([^\s"'<>\\]+)"#,
+        pattern: r#"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://([^/\s:?#"'<>\\]*):([^/\s?#"'<>\\]+)@([^/\s?#"'<>\\@]+[^\s"'<>\\]*)"#,
+        prefilter_literals: &["://"],
         prefer_group_1: false,
         validator: RuleValidator::DbUriPassword,
     },
     RegexRuleSpec {
         id: "URL_BASIC_AUTH_CREDENTIALS",
         category: "crypto_auth_pii",
-        pattern: r#"\b(?:https?|ftps?|sftp|ssh|smtps?|ldaps?|git)://([^/\s:@"'<>\\]+):([^/@\s"'<>\\]+)@[^\s"'<>\\]+"#,
+        pattern: r#"(?i)\b(?:https?|ftps?|sftp|ssh|smtps?|ldaps?|git)://([^/\s:?#"'<>\\]*):([^/\s?#"'<>\\]+)@([^/\s?#"'<>\\@]+[^\s"'<>\\]*)"#,
+        prefilter_literals: &["://"],
         prefer_group_1: false,
         validator: RuleValidator::DbUriPassword,
     },
@@ -800,16 +879,38 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "AUTH_BEARER_BASIC_HEADER",
         category: "crypto_auth_pii",
-        pattern: r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic|Token|ApiKey)\s+([A-Za-z0-9._~+/-]{16,}=*)",
+        pattern: r#"(?i)\bAuthorization["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token|ApiKey)\s+([A-Za-z0-9._~+/-]{16,}=*)"#,
+        prefilter_literals: &["(?i-u)authorization"],
         prefer_group_1: true,
         validator: RuleValidator::Standard,
     },
 ];
 
-fn compiled_regex_rules() -> &'static [CompiledRegexRule] {
-    static RULES: OnceLock<Vec<CompiledRegexRule>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        REGEX_SPECS
+fn compiled_rule_set() -> &'static CompiledRuleSet {
+    static RULE_SET: OnceLock<CompiledRuleSet> = OnceLock::new();
+    RULE_SET.get_or_init(|| {
+        let mut lit_patterns: Vec<&'static str> = Vec::with_capacity(96);
+        let mut prefilter_to_rule: Vec<usize> = Vec::with_capacity(96);
+        let mut discord_bot_rule_idx = None;
+
+        for (rule_idx, spec) in REGEX_SPECS.iter().enumerate() {
+            if spec.prefilter_literals.is_empty() {
+                debug_assert_eq!(spec.id, "DISCORD_BOT_TOKEN");
+                discord_bot_rule_idx = Some(rule_idx);
+            } else {
+                for &lit in spec.prefilter_literals {
+                    lit_patterns.push(lit);
+                    prefilter_to_rule.push(rule_idx);
+                }
+            }
+        }
+
+        let prefilter = RegexSetBuilder::new(lit_patterns)
+            .unicode(false)
+            .build()
+            .expect("all SecretFirewall literal prefilter patterns must compile");
+
+        let rules = REGEX_SPECS
             .iter()
             .enumerate()
             .map(|(priority, spec)| CompiledRegexRule {
@@ -821,7 +922,14 @@ fn compiled_regex_rules() -> &'static [CompiledRegexRule] {
                 prefer_group_1: spec.prefer_group_1,
                 validator: spec.validator,
             })
-            .collect()
+            .collect();
+
+        CompiledRuleSet {
+            prefilter,
+            prefilter_to_rule,
+            discord_bot_rule_idx,
+            rules,
+        }
     })
 }
 
@@ -905,19 +1013,14 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
 }
 
 fn is_valid_jwt(token: &str) -> bool {
-    let mut parts = token.split('.');
-    let Some(header_b64) = parts.next() else {
-        return false;
+    let parts: Vec<&str> = token.split('.').collect();
+    let header_b64 = match parts.as_slice() {
+        // 3-segment JWS: header.payload.signature
+        [hdr, payload, sig] if payload.len() >= 4 && sig.len() >= 6 => *hdr,
+        // 5-segment JWE: header.encrypted_key.iv.ciphertext.tag
+        [hdr, _ek, iv, ct, tag] if iv.len() >= 6 && ct.len() >= 6 && tag.len() >= 8 => *hdr,
+        _ => return false,
     };
-    let Some(payload_b64) = parts.next() else {
-        return false;
-    };
-    let Some(sig_b64) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() || payload_b64.len() < 4 || sig_b64.len() < 6 {
-        return false;
-    }
 
     let Some(header_bytes) = decode_base64url(header_b64) else {
         return false;
@@ -932,7 +1035,11 @@ fn is_valid_jwt(token: &str) -> bool {
     let has_alg = obj.get("alg").and_then(|v| v.as_str()).is_some();
     let has_typ = obj.get("typ").and_then(|v| v.as_str()).is_some();
     let has_enc = obj.get("enc").and_then(|v| v.as_str()).is_some();
-    has_alg || has_typ || has_enc
+    if parts.len() == 5 {
+        has_enc || has_alg
+    } else {
+        has_alg || has_typ || has_enc
+    }
 }
 
 fn passes_luhn(digits: &[u8]) -> bool {
@@ -1111,7 +1218,36 @@ fn scan_credit_cards(text: &str) -> Vec<(usize, usize)> {
     results
 }
 
+fn has_at_least_n_digits(text: &str, min_digits: usize) -> bool {
+    let mut count = 0usize;
+    if text.is_ascii() {
+        for &b in text.as_bytes() {
+            if b.is_ascii_digit() {
+                count += 1;
+                if count >= min_digits {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    for ch in text.chars() {
+        if ch.is_ascii_digit() || matches!(ch, '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}') {
+            count += 1;
+            if count >= min_digits {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn scan_otp_6digit(text: &str) -> Vec<(usize, usize)> {
+    // Fast-path: a 6-digit OTP requires at least 6 decimal digits (ASCII or Arabic-Indic).
+    if !has_at_least_n_digits(text, 6) {
+        return Vec::new();
+    }
+
     static STANDALONE_RE: OnceLock<Regex> = OnceLock::new();
     static EN_CTX_RE: OnceLock<Regex> = OnceLock::new();
     static AR_CTX_RE: OnceLock<Regex> = OnceLock::new();
@@ -1238,69 +1374,134 @@ struct RawCandidate {
 fn is_stealth_smuggling_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200B}'..='\u{200F}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
+            | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
     )
 }
 
-fn collect_raw_candidates(text: &str) -> Vec<RawCandidate> {
-    let mut candidates: Vec<RawCandidate> = Vec::new();
+fn run_compiled_regex_rule(
+    rule: &CompiledRegexRule,
+    text: &str,
+    candidates: &mut Vec<RawCandidate>,
+) {
+    if rule.validator == RuleValidator::DbUriPassword && !text.as_bytes().contains(&b'@') {
+        return;
+    }
 
-    for rule in compiled_regex_rules() {
-        if rule.prefer_group_1 || rule.validator == RuleValidator::DbUriPassword {
-            for caps in rule.regex.captures_iter(text) {
-                let Some(full) = caps.get(0) else {
+    if rule.prefer_group_1 || rule.validator == RuleValidator::DbUriPassword {
+        for caps in rule.regex.captures_iter(text) {
+            let Some(full) = caps.get(0) else {
+                continue;
+            };
+            if rule.validator == RuleValidator::DbUriPassword {
+                let Some(pw) = caps.get(2) else {
                     continue;
                 };
-                if rule.validator == RuleValidator::DbUriPassword {
-                    let Some(pw) = caps.get(2) else {
-                        continue;
-                    };
-                    if !is_valid_db_password(pw.as_str()) {
-                        continue;
-                    }
-                    candidates.push(RawCandidate {
-                        rule_id: rule.id,
-                        category: rule.category,
-                        priority: rule.priority,
-                        start: full.start(),
-                        end: full.end(),
-                    });
+                if !is_valid_db_password(pw.as_str()) {
                     continue;
                 }
+                candidates.push(RawCandidate {
+                    rule_id: rule.id,
+                    category: rule.category,
+                    priority: rule.priority,
+                    start: full.start(),
+                    end: full.end(),
+                });
+                continue;
+            }
 
-                let chosen = caps.get(1).unwrap_or(full);
-                if is_placeholder_secret(chosen.as_str()) {
-                    continue;
-                }
-                candidates.push(RawCandidate {
-                    rule_id: rule.id,
-                    category: rule.category,
-                    priority: rule.priority,
-                    start: chosen.start(),
-                    end: chosen.end(),
-                });
+            let chosen = caps.get(1).unwrap_or(full);
+            if is_placeholder_secret(chosen.as_str()) {
+                continue;
             }
-        } else {
-            for mat in rule.regex.find_iter(text) {
-                let slice = mat.as_str();
-                if is_placeholder_secret(slice) {
+            candidates.push(RawCandidate {
+                rule_id: rule.id,
+                category: rule.category,
+                priority: rule.priority,
+                start: chosen.start(),
+                end: chosen.end(),
+            });
+        }
+    } else {
+        for mat in rule.regex.find_iter(text) {
+            let slice = mat.as_str();
+            if rule.validator == RuleValidator::PrivateKeyBlock {
+                if slice.contains("[REDACTED:") {
                     continue;
                 }
-                if rule.validator == RuleValidator::JwtHeader && !is_valid_jwt(slice) {
-                    continue;
-                }
-                candidates.push(RawCandidate {
-                    rule_id: rule.id,
-                    category: rule.category,
-                    priority: rule.priority,
-                    start: mat.start(),
-                    end: mat.end(),
-                });
+            } else if is_placeholder_secret(slice) {
+                continue;
             }
+            if rule.validator == RuleValidator::JwtHeader && !is_valid_jwt(slice) {
+                continue;
+            }
+            candidates.push(RawCandidate {
+                rule_id: rule.id,
+                category: rule.category,
+                priority: rule.priority,
+                start: mat.start(),
+                end: mat.end(),
+            });
+        }
+    }
+}
+
+fn is_base64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Sound necessary-condition byte guard for `DISCORD_BOT_TOKEN`:
+/// Every valid token matches `[MN][A-Za-z0-9_-]{22,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{26,64}`,
+/// so there MUST be two `.` bytes separated by exactly 6 base64url bytes with >=23 bytes before
+/// the first dot and >=26 bytes after the second dot.
+fn has_discord_token_shape(bytes: &[u8]) -> bool {
+    if bytes.len() < 57 {
+        return false;
+    }
+    let max_first_dot = bytes.len() - 34; // 1 + 6 + 1 + 26 = 34
+    let mut i = 23usize;
+    while i <= max_first_dot {
+        if bytes[i] == b'.'
+            && bytes[i + 7] == b'.'
+            && bytes[i + 1..i + 7].iter().all(|&b| is_base64url_byte(b))
+            && is_base64url_byte(bytes[i - 1])
+            && is_base64url_byte(bytes[i + 8])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn collect_raw_candidates(text: &str) -> Vec<RawCandidate> {
+    let mut candidates: Vec<RawCandidate> = Vec::new();
+    let rule_set = compiled_rule_set();
+
+    // Single-pass literal prefilter triggers ONLY rules whose mandatory literal anchor appears.
+    debug_assert!(rule_set.rules.len() <= 128);
+    let mut matched_rules_mask = 0u128;
+    for lit_idx in rule_set.prefilter.matches(text) {
+        let rule_idx = rule_set.prefilter_to_rule[lit_idx];
+        let bit = 1u128 << rule_idx;
+        if (matched_rules_mask & bit) == 0 {
+            matched_rules_mask |= bit;
+            run_compiled_regex_rule(&rule_set.rules[rule_idx], text, &mut candidates);
+        }
+    }
+
+    // Dedicated sound O(n) byte guard for `DISCORD_BOT_TOKEN`.
+    if let Some(rule_idx) = rule_set.discord_bot_rule_idx {
+        if has_discord_token_shape(text.as_bytes()) {
+            run_compiled_regex_rule(&rule_set.rules[rule_idx], text, &mut candidates);
         }
     }
 
@@ -1349,7 +1550,8 @@ pub(crate) fn scan_secrets_impl(text: &str) -> Vec<SecretMatch> {
     // Defeat zero-width and Trojan-Source BiDi secret smuggling inside tokens
     // while mapping matched byte spans back onto exact original UTF-8 boundaries
     // using a sparse gap table (O(removed gaps) memory instead of O(text.len())).
-    if text.chars().any(is_stealth_smuggling_char) {
+    // Pure ASCII inputs can never contain any multi-byte stealth smuggling character.
+    if !text.is_ascii() && text.chars().any(is_stealth_smuggling_char) {
         let mut stripped = String::with_capacity(text.len());
         let mut gaps: Vec<(usize, usize)> = Vec::new();
         let mut removed_bytes = 0usize;

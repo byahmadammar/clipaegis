@@ -983,4 +983,363 @@ mod tests {
             "text"
         );
     }
+
+    #[test]
+    fn sorted_binary_search_tables_invariant() {
+        assert!(
+            sanitize::TRACKING_PARAM_NAMES
+                .windows(2)
+                .all(|w| w[0] < w[1]),
+            "TRACKING_PARAM_NAMES must stay strictly sorted for binary_search"
+        );
+        assert!(
+            bip39::PROSE_GRAMMAR_WORDS
+                .windows(2)
+                .all(|w| w[0] < w[1]),
+            "PROSE_GRAMMAR_WORDS must stay strictly sorted for binary_search"
+        );
+        assert!(
+            bip39::CONTEXT_PREFIX_WORDS
+                .windows(2)
+                .all(|w| w[0] < w[1]),
+            "CONTEXT_PREFIX_WORDS must stay strictly sorted for binary_search"
+        );
+        assert!(
+            bip39::wordlist().windows(2).all(|w| w[0] < w[1]),
+            "bip39 wordlist must stay strictly sorted for binary_search"
+        );
+    }
+
+    #[test]
+    fn closes_truncation_leaks_and_format_bypasses_in_secret_firewall() {
+        // 1. Long AWS STS session token (>300 chars) must NOT leak tail bytes
+        let long_sts = "IQoJb3JpZ2luX2VjE".repeat(25);
+        let aws_sess = format!("AWS_SESSION_TOKEN=\"{long_sts}\"");
+        let aws_redacted = sanitize_and_redact(&aws_sess);
+        assert!(
+            !aws_redacted.contains(&long_sts[120..160]),
+            "AWS session token tail leaked: {aws_redacted}"
+        );
+        assert!(scan_secrets(&aws_redacted).is_empty());
+
+        // 2. Long GCP OAuth (>250 chars), PyPI (>230 chars), Vault batch (>220 chars), Grafana Cloud (>200 chars)
+        let long_gcp = format!("ya29.{}", "a0AfH6SMBx9K2mP7qR4tV8wZ1".repeat(12));
+        let long_pypi = format!("pypi-{}", "AgEIcHlwaS5vcmcCJGNhYmMx".repeat(11));
+        let long_vault = format!("hvb.{}", "AAAAAQK9xK2mP7qR4tV8wZ1bN".repeat(10));
+        let long_grafana = format!("glc_{}", "eyJvIjoiMTIzNDUiLCJuIjoia".repeat(10));
+        for (name, sample) in [
+            ("gcp", long_gcp),
+            ("pypi", long_pypi),
+            ("vault", long_vault),
+            ("grafana", long_grafana),
+        ] {
+            let hits = scan_secrets(&sample);
+            assert!(!hits.is_empty(), "long {name} token bypassed firewall");
+            let redacted = sanitize_and_redact(&sample);
+            assert!(
+                scan_secrets(&redacted).is_empty() && !redacted.contains(&sample[sample.len() - 16..]),
+                "long {name} token leaked tail: {redacted}"
+            );
+        }
+
+        // 3. Trailing hyphen on base64url tokens (glpat, sk-proj, JWT, Discord bot)
+        let trailing_dash_glpat = format!("token {} end", join_parts(&["glpat-", "1234567890123456789-"]));
+        assert_eq!(scan_secrets(&trailing_dash_glpat).len(), 1);
+        let trailing_dash_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzQyIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5-";
+        let jwt_hits = scan_secrets(trailing_dash_jwt);
+        assert_eq!(jwt_hits.len(), 1);
+        assert_eq!(jwt_hits[0].byte_range, (0, trailing_dash_jwt.len()));
+
+        // 4. 5-segment JWE (header.encrypted_key.iv.ciphertext.tag) must redact ALL 5 segments
+        let jwe = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..Z0hJSkxNTk9Q.U2VjcmV0UGF5bG9hZENpcGhlcnRleHQ.VGFnMTIzNDU2Nzg5MA";
+        let jwe_hits = scan_secrets(jwe);
+        assert_eq!(jwe_hits.len(), 1);
+        assert_eq!(jwe_hits[0].rule_id, "JWT_TOKEN");
+        assert_eq!(jwe_hits[0].byte_range, (0, jwe.len()));
+        assert!(!sanitize_and_redact(jwe).contains("U2VjcmV0UGF5bG9hZENpcGhlcnRleHQ"));
+
+        // 5. GPG/PGP `PRIVATE KEY BLOCK` with `Comment: example.com`
+        let pgp_key = [
+            ["-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"].concat(),
+            "Comment: release-signing@example.com".to_string(),
+            "lQOYBGX9exampleBodyData0123456789ABCDEF==".to_string(),
+            ["-----END ", "PGP PRIVATE KEY BLOCK-----"].concat(),
+        ]
+        .join("\n");
+        let pgp_hits = scan_secrets(&pgp_key);
+        assert_eq!(pgp_hits.len(), 1);
+        assert_eq!(pgp_hits[0].rule_id, "PEM_PRIVATE_KEY");
+        assert!(scan_secrets(&sanitize_and_redact(&pgp_key)).is_empty());
+
+        // 6. Full 46-line RSA-4096 PuTTY `.ppk` with `Comment: example-prod`
+        let mut ppk_lines = vec![
+            "PuTTY-User-Key-File-3: ssh-rsa".to_string(),
+            "Encryption: none".to_string(),
+            "Comment: prod-example-server".to_string(),
+            "Public-Lines: 6".to_string(),
+        ];
+        for i in 0..6 {
+            ppk_lines.push(format!("AAAAB3NzaC1yc2EAAAADAQABAAACAQC{i:02}abcdef0123456789"));
+        }
+        ppk_lines.push("Private-Lines: 32".to_string());
+        for i in 0..32 {
+            ppk_lines.push(format!("PRIVATEKEYLINE{i:02}ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
+        }
+        ppk_lines.push("Private-MAC: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string());
+        let ppk = ppk_lines.join("\n");
+        let ppk_redacted = sanitize_and_redact(&ppk);
+        assert!(!ppk_redacted.contains("PRIVATEKEYLINE31"), "PuTTY bottom half leaked: {ppk_redacted}");
+        assert!(!ppk_redacted.contains("Private-MAC"), "PuTTY MAC leaked: {ppk_redacted}");
+
+        // 7. JSON-quoted contextual API keys & Authorization headers
+        let json_creds = join_parts(&[
+            r#"{"MISTRAL_API_KEY": ""#,
+            "ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2",
+            r#"", "CLOUDFLARE_API_TOKEN": ""#,
+            "Cf9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ",
+            r#"", "Authorization": "Bearer "#,
+            "opaqueJsonSessionToken_9876543210",
+            r#""}"#,
+        ]);
+        let json_redacted = sanitize_and_redact(&json_creds);
+        assert!(!json_redacted.contains("ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2"));
+        assert!(!json_redacted.contains("Cf9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"));
+        assert!(!json_redacted.contains("opaqueJsonSessionToken_9876543210"));
+        assert!(scan_secrets(&json_redacted).is_empty());
+
+        // 8. Azure email-username DB URI, password with `@`, empty-username basic auth, uppercase scheme, Discord v10 webhook
+        let azure_db = join_parts(&[
+            "POSTGRES://admin@myserver:",
+            "P@ssw0rd99!",
+            "@myserver.postgres.database.azure.com:5432/prod",
+        ]);
+        let azure_redacted = sanitize_and_redact(&azure_db);
+        assert!(!azure_redacted.contains("P@ssw0rd99!"));
+        assert!(azure_redacted.contains("[REDACTED:DB_URI_PASSWORD]"));
+        assert!(scan_secrets(&azure_redacted).is_empty());
+
+        let empty_user_url = join_parts(&["HTTPS://:", "Tok3nPass99x!", "@api.internal/v2"]);
+        let empty_user_redacted = sanitize_and_redact(&empty_user_url);
+        assert!(!empty_user_redacted.contains("Tok3nPass99x!"));
+        assert!(scan_secrets(&empty_user_redacted).is_empty());
+
+        let discord_v10 = join_parts(&[
+            "HTTPS://discord.com/api/v10/webhooks/123456789012345678/",
+            "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdEfGhIjKlMn",
+        ]);
+        assert!(scan_secrets(&discord_v10)
+            .iter()
+            .any(|m| m.rule_id == "DISCORD_WEBHOOK_URL"));
+
+        // Benign URL with port + query/fragment `@` must NOT false-positive
+        assert!(scan_secrets("https://example.com:8080?email=foo@bar.com").is_empty());
+        assert!(scan_secrets("https://example.com:8080#section@foo").is_empty());
+    }
+
+    #[test]
+    fn closes_stealth_unicode_bip39_and_path_scrubbing_bypasses() {
+        // Soft hyphen (U+00AD), Arabic Letter Mark (U+061C), Word Joiner (U+2060), Variation Selector (U+FE0F)
+        let key_body = "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ";
+        for stealth in ['\u{00AD}', '\u{034F}', '\u{061C}', '\u{2060}', '\u{2061}', '\u{FE0F}'] {
+            let smuggled = format!("sk-proj-{stealth}{key_body}");
+            let hits = scan_secrets(&smuggled);
+            assert!(
+                !hits.is_empty(),
+                "stealth U+{:04X} bypassed scan_secrets",
+                stealth as u32
+            );
+            let redacted = sanitize_and_redact(&smuggled);
+            assert!(
+                !redacted.contains(key_body) && scan_secrets(&redacted).is_empty(),
+                "stealth U+{:04X} leaked through sanitize_and_redact: {redacted}",
+                stealth as u32
+            );
+        }
+
+        // BIP-39 UPPERCASE, Title-Case, wallet prefix, odd-token numbered inline, 3x4 numbered grid
+        let upper_seed = "ABANDON ABILITY ABLE ABOUT ABOVE ABSENT ABSORB ABSTRACT ABSURD ABUSE ACCESS ACCIDENT";
+        let title_seed = "Abandon Ability Able About Above Absent Absorb Abstract Absurd Abuse Access Accident";
+        let wallet_prefix = "wallet abandon ability able about above absent absorb abstract absurd abuse access accident";
+        let odd_numbered = "seed 1. abandon 2. ability 3. able 4. about 5. above 6. absent 7. absorb 8. abstract 9. absurd 10. abuse 11. access 12. accident";
+        let grid_numbered = [
+            "1. abandon  2. ability  3. able",
+            "4. about    5. above    6. absent",
+            "7. absorb   8. abstract 9. absurd",
+            "10. abuse   11. access  12. accident",
+        ]
+        .join("\n");
+        for (label, sample) in [
+            ("upper", upper_seed),
+            ("title", title_seed),
+            ("wallet_prefix", wallet_prefix),
+            ("odd_numbered", odd_numbered),
+            ("grid_numbered", grid_numbered.as_str()),
+        ] {
+            let hits = scan_secrets(sample);
+            assert!(
+                hits.iter().any(|m| m.rule_id == "BIP39_SEED_PHRASE"),
+                "BIP-39 variant '{label}' bypassed firewall"
+            );
+            assert!(scan_secrets(&sanitize_and_redact(sample)).is_empty());
+        }
+
+        // Quad-backslash JSON path, SMB admin share, macOS lowercase /users/, prose-conjunction dir before `\`
+        let tricky_paths = concat!(
+            r#"quad="C:\\\\Users\\\\John Smith\\\\secret.env" | "#,
+            r#"smb=\\FILESRV01\C$\Users\Jane Doe\Desktop\a.txt | "#,
+            r#"mac=/users/alice/.ssh/id_ed25519 | "#,
+            r#"conj=C:\Users\Alex is Admin\Documents\plan.md | "#,
+            r#"url=HTTPS://Example.com/docs?utm_source=x&gbraid=abc&id=9#top"#
+        );
+        let scrubbed = sanitize_and_redact(tricky_paths);
+        for leaked in ["John", "Smith", "Jane", "Doe", "alice", "Alex", "Admin", "utm_source", "gbraid"] {
+            assert!(!scrubbed.contains(leaked), "leaked '{leaked}' in: {scrubbed}");
+        }
+        assert!(scrubbed.contains("HTTPS://Example.com/docs?id=9#top"));
+    }
+
+    #[test]
+    fn deterministic_fuzz_guard_never_panics_and_reaches_fixpoint() {
+        let mut seed: u64 = 0x5EED_CAFE_1234_ABCD;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let fragments = [
+            "sk-proj-A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ",
+            "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD",
+            "C:\\Users\\John Smith\\AppData\\file.txt",
+            "C:\\\\Users\\\\Jane Doe\\\\.env",
+            "/mnt/c/Users/Mary Jane/repo",
+            "HTTPS://deploy:Pass99!@host.local/a?utm_source=1&k=2#f",
+            "postgres://admin@srv:P@ss99@db.local:5432/app",
+            "ملاحظة 🔐👨‍👩‍👧‍👦 ",
+            "\u{200B}",
+            "\u{202E}",
+            "\u{00AD}",
+            "\u{061C}",
+            "\u{2060}",
+            " ",
+            "\n",
+            "\"",
+            "\\",
+            "/",
+            ":",
+            "@",
+            "4532-0151-1283-0366",
+            "abandon ability able about above absent absorb abstract absurd abuse access accident",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5-",
+        ];
+
+        for _ in 0..300 {
+            let count = (next_u64() as usize % 8) + 1;
+            let mut input = String::new();
+            for _ in 0..count {
+                let idx = (next_u64() as usize) % fragments.len();
+                input.push_str(fragments[idx]);
+            }
+
+            let matches = scan_secrets(&input);
+            let mut prev_end = 0usize;
+            for m in &matches {
+                assert!(input.is_char_boundary(m.byte_range.0));
+                assert!(input.is_char_boundary(m.byte_range.1));
+                assert!(m.byte_range.0 >= prev_end && m.byte_range.0 < m.byte_range.1);
+                prev_end = m.byte_range.1;
+            }
+
+            let scrubbed = sanitize_and_redact(&input);
+            assert!(
+                scan_secrets(&scrubbed).is_empty(),
+                "fuzz input left residual secret:\nIN:  {input:?}\nOUT: {scrubbed:?}"
+            );
+            assert_eq!(
+                sanitize_and_redact(&scrubbed),
+                scrubbed,
+                "sanitize_and_redact not idempotent on:\n{input:?}"
+            );
+
+            let _ = clean_tracking_urls(&input);
+            let _ = classify_text_kind(&input);
+            let norm = normalize_for_search(&input);
+            let _ = search_score(&norm, &input);
+        }
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with `cargo test -p clipaegis-guard --release perf_benchmark_guard_pipeline -- --ignored --nocapture`"]
+    fn perf_benchmark_guard_pipeline() {
+        use std::time::Instant;
+
+        let benign_corpus: Vec<String> = (0..200)
+            .map(|i| {
+                format!(
+                    "Entry #{i}: pub fn handle_request(id: u64) -> Result<(), Error> {{ // ClipAegis local encrypted vault note إعدادات الأمان {i} }}"
+                )
+            })
+            .collect();
+        let mixed_secret = join_parts(&[
+            "Log from C:\\Users\\John Smith\\app\\.env: key=sk",
+            "-proj-A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ and https://docs.example.com/guide?utm_source=x&id=42",
+        ]);
+        let large_benign = "Normal developer log line without secrets or profile paths. ".repeat(1024);
+
+        // Warmup OnceLock regexes
+        let _ = scan_secrets(&mixed_secret);
+        let _ = sanitize_and_redact(&mixed_secret);
+
+        let rounds = 5;
+        let mut scan_benign_ms = Vec::with_capacity(rounds);
+        let mut redact_benign_ms = Vec::with_capacity(rounds);
+        let mut redact_secret_ms = Vec::with_capacity(rounds);
+        let mut scan_large_ms = Vec::with_capacity(rounds);
+
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            let mut hits = 0usize;
+            for item in &benign_corpus {
+                hits += scan_secrets(item).len();
+            }
+            assert_eq!(hits, 0);
+            scan_benign_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            let mut changed = 0usize;
+            for item in &benign_corpus {
+                if sanitize_and_redact(item) != *item {
+                    changed += 1;
+                }
+            }
+            assert_eq!(changed, 0);
+            redact_benign_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+            let t2 = Instant::now();
+            for _ in 0..200 {
+                let r = sanitize_and_redact(&mixed_secret);
+                assert!(r.contains("[USER]"));
+            }
+            redact_secret_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+
+            let t3 = Instant::now();
+            for _ in 0..20 {
+                assert!(scan_secrets(&large_benign).is_empty());
+            }
+            scan_large_ms.push(t3.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        println!(
+            "BENCH scan_benign_200={:.3}ms redact_benign_200={:.3}ms redact_secret_200={:.3}ms scan_60kb_x20={:.3}ms",
+            median(scan_benign_ms),
+            median(redact_benign_ms),
+            median(redact_secret_ms),
+            median(scan_large_ms),
+        );
+    }
 }
