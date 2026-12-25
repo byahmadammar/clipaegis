@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_STDIN_REDACT_BYTES: usize = 16 * 1024 * 1024;
 const MIN_EXPECTED_DETECTORS: usize = 65;
@@ -155,7 +155,10 @@ fn main() {
 
         let data_dir = Vault::portable_data_dir();
         if let Err(err) = clipaegis_gui::run_gui(data_dir, false) {
-            eprintln!("clipaegis error: {err}");
+            eprintln!(
+                "clipaegis error: {}",
+                clipaegis_mcp::enforce_outbound_redaction(&err)
+            );
             std::process::exit(1);
         }
         return;
@@ -163,7 +166,10 @@ fn main() {
 
     let cli = Cli::parse();
     if let Err(err) = dispatch(cli) {
-        eprintln!("clipaegis error: {err}");
+        eprintln!(
+            "clipaegis error: {}",
+            clipaegis_mcp::enforce_outbound_redaction(&err)
+        );
         std::process::exit(1);
     }
 }
@@ -226,61 +232,72 @@ fn parse_kind_opt(kind: Option<&str>) -> Result<Option<ClipKind>, String> {
             "code" => Ok(Some(ClipKind::Code)),
             "link" => Ok(Some(ClipKind::Link)),
             "image" | "image_ocr" | "ocr" => Ok(Some(ClipKind::ImageOcr)),
-            other => Err(format!(
+            other => Err(clipaegis_mcp::enforce_outbound_redaction(&format!(
                 "Invalid --kind '{other}': expected all, text, code, link, or image_ocr"
-            )),
+            ))),
         },
     }
 }
 
-fn format_entry_value(entry: &ClipEntry, raw: bool, score: Option<i64>) -> Value {
-    let text = if raw {
-        entry.text.clone()
-    } else {
-        clipaegis_mcp::enforce_outbound_redaction(&entry.text)
-    };
-    let ocr_text = entry.ocr_text.as_deref().map(|o| {
-        if raw {
-            o.to_string()
-        } else {
-            clipaegis_mcp::enforce_outbound_redaction(o)
-        }
-    });
-    let source_app = if raw {
-        entry.source_app.clone()
-    } else {
-        clipaegis_mcp::enforce_outbound_redaction(&entry.source_app)
-    };
-    let tags: Vec<String> = entry
-        .tags
-        .iter()
-        .map(|t| {
-            if raw {
-                t.clone()
-            } else {
-                clipaegis_mcp::enforce_outbound_redaction(t)
-            }
-        })
-        .collect();
+struct PreparedEntryFields {
+    id: String,
+    text: String,
+    ocr_text: Option<String>,
+    source_app: String,
+    tags: Vec<String>,
+}
 
+fn prepare_entry_fields(entry: &ClipEntry, raw: bool) -> PreparedEntryFields {
+    if raw {
+        PreparedEntryFields {
+            id: entry.id.clone(),
+            text: entry.text.clone(),
+            ocr_text: entry.ocr_text.clone(),
+            source_app: entry.source_app.clone(),
+            tags: entry.tags.clone(),
+        }
+    } else {
+        PreparedEntryFields {
+            id: clipaegis_mcp::enforce_outbound_redaction(&entry.id),
+            text: clipaegis_mcp::enforce_outbound_redaction(&entry.text),
+            ocr_text: entry
+                .ocr_text
+                .as_deref()
+                .map(clipaegis_mcp::enforce_outbound_redaction),
+            source_app: clipaegis_mcp::enforce_outbound_redaction(&entry.source_app),
+            tags: entry
+                .tags
+                .iter()
+                .map(|t| clipaegis_mcp::enforce_outbound_redaction(t))
+                .collect(),
+        }
+    }
+}
+
+fn entry_fields_to_value(
+    entry: &ClipEntry,
+    fields: PreparedEntryFields,
+    raw: bool,
+    score: Option<i64>,
+) -> Value {
     let char_count = if raw {
         entry.char_count
     } else {
-        text.chars().count()
+        fields.text.chars().count()
     };
 
     let mut val = json!({
-        "id": entry.id,
+        "id": fields.id,
         "kind": entry.kind.as_str(),
-        "text": text,
-        "ocr_text": ocr_text,
+        "text": fields.text,
+        "ocr_text": fields.ocr_text,
         "has_image": entry.image_png_b64.is_some(),
         "image_dims": entry.image_dims,
-        "source_app": source_app,
+        "source_app": fields.source_app,
         "created_at_ms": entry.created_at_ms,
         "updated_at_ms": entry.updated_at_ms,
         "pinned": entry.pinned,
-        "tags": tags,
+        "tags": fields.tags,
         "char_count": char_count,
         "redacted": !raw
     });
@@ -289,6 +306,11 @@ fn format_entry_value(entry: &ClipEntry, raw: bool, score: Option<i64>) -> Value
         obj.insert("score".to_string(), json!(sc));
     }
     val
+}
+
+fn format_entry_value(entry: &ClipEntry, raw: bool, score: Option<i64>) -> Value {
+    let fields = prepare_entry_fields(entry, raw);
+    entry_fields_to_value(entry, fields, raw, score)
 }
 
 fn single_line_preview(s: &str, max_chars: usize) -> String {
@@ -402,38 +424,20 @@ fn cmd_search(
 
     let mut matched: Vec<(i64, i64, Value)> = Vec::new();
     for entry in vault.entries() {
-        let candidate_text = if raw {
-            format!(
-                "{} {} {} {}",
-                entry.text,
-                entry.ocr_text.as_deref().unwrap_or(""),
-                entry.tags.join(" "),
-                entry.source_app
-            )
-        } else {
-            format!(
-                "{} {} {} {}",
-                clipaegis_mcp::enforce_outbound_redaction(&entry.text),
-                entry
-                    .ocr_text
-                    .as_deref()
-                    .map(clipaegis_mcp::enforce_outbound_redaction)
-                    .unwrap_or_default(),
-                entry
-                    .tags
-                    .iter()
-                    .map(|t| clipaegis_mcp::enforce_outbound_redaction(t))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                clipaegis_mcp::enforce_outbound_redaction(&entry.source_app)
-            )
-        };
+        let fields = prepare_entry_fields(entry, raw);
+        let candidate_text = format!(
+            "{} {} {} {}",
+            fields.text,
+            fields.ocr_text.as_deref().unwrap_or(""),
+            fields.tags.join(" "),
+            fields.source_app
+        );
 
         if let Some(score) = clipaegis_guard::search_score(query, &candidate_text) {
             matched.push((
                 score,
                 entry.updated_at_ms,
-                format_entry_value(entry, raw, Some(score)),
+                entry_fields_to_value(entry, fields, raw, Some(score)),
             ));
         }
     }
@@ -489,8 +493,11 @@ fn cmd_redact(
                     "stdin input exceeds maximum allowed size of {MAX_STDIN_REDACT_BYTES} bytes"
                 ));
             }
-            String::from_utf8(std::mem::take(&mut *buf))
-                .map_err(|_| "stdin input is not valid UTF-8".to_string())?
+            String::from_utf8(std::mem::take(&mut *buf)).map_err(|e| {
+                let mut invalid = e.into_bytes();
+                invalid.zeroize();
+                "stdin input is not valid UTF-8".to_string()
+            })?
         }
         (None, false) => {
             return Err("Provide either --input <TEXT> or --stdin".to_string());
@@ -721,12 +728,12 @@ fn cmd_doctor(data_dir: &Path, explicit_override: bool, as_json: bool) -> Result
             "version": env!("CARGO_PKG_VERSION"),
             "dpapi_self_test": {
                 "ok": dpapi_res.is_ok(),
-                "error": dpapi_res.as_ref().err().map(|e| e.to_string())
+                "error": dpapi_res.as_ref().err().map(|e| clipaegis_mcp::enforce_outbound_redaction(&e.to_string()))
             },
             "aead_self_test": {
                 "ok": aead_res.is_ok(),
                 "cipher": "AES-256-GCM",
-                "error": aead_res.as_ref().err().map(|e| e.to_string())
+                "error": aead_res.as_ref().err().map(|e| clipaegis_mcp::enforce_outbound_redaction(&e.to_string()))
             },
             "secret_firewall": {
                 "ok": detectors_ok,

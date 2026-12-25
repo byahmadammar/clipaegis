@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Hard 16 MiB maximum frame size enforced strictly BEFORE body allocation.
 pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -102,7 +102,7 @@ fn sync_vault_from_disk(
     vault: &mut Vault,
     last_stamp: &mut Option<VaultDiskStamp>,
 ) -> Result<(), String> {
-    let stamp = match VaultDiskStamp::probe(data_dir) {
+    let stamp_before = match VaultDiskStamp::probe(data_dir) {
         Ok(s) => s,
         Err(err) => {
             vault.clear_entries_in_memory();
@@ -111,14 +111,21 @@ fn sync_vault_from_disk(
         }
     };
 
-    if last_stamp.as_ref() == Some(&stamp) {
+    if last_stamp.as_ref() == Some(&stamp_before) {
         return Ok(());
     }
 
     match Vault::open_readonly(data_dir) {
         Ok(fresh) => {
+            let stamp_after = VaultDiskStamp::probe(data_dir).ok();
             *vault = fresh;
-            *last_stamp = Some(stamp);
+            // Only cache the stamp if disk files stayed stable across decryption,
+            // preventing a TOCTOU race from certifying a stale RAM snapshot.
+            *last_stamp = if stamp_after.as_ref() == Some(&stamp_before) {
+                Some(stamp_before)
+            } else {
+                None
+            };
             Ok(())
         }
         Err(err) => {
@@ -133,8 +140,49 @@ fn sync_vault_from_disk(
     }
 }
 
-fn request_reads_vault(raw_json: &str) -> bool {
-    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw_json.trim()) else {
+fn zeroize_json_value(val: &mut Value) {
+    match val {
+        Value::String(s) => s.zeroize(),
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                zeroize_json_value(item);
+            }
+            arr.clear();
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                zeroize_json_value(v);
+            }
+            map.clear();
+        }
+        _ => {}
+    }
+}
+
+/// RAII wrapper that recursively zeroizes all strings inside a parsed incoming
+/// JSON-RPC `serde_json::Value` on drop so raw secrets sent to tools like
+/// `sanitize_text_for_ai` never linger unzeroized on the heap.
+struct ZeroizingJsonValue(Value);
+
+impl Drop for ZeroizingJsonValue {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
+
+fn parsed_expects_response(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return true;
+    };
+    let is_notif = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m == "notifications/initialized" || m.starts_with("notifications/"));
+    !is_notif && obj.contains_key("id")
+}
+
+fn parsed_reads_vault(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
         return false;
     };
     if obj.get("method").and_then(Value::as_str) != Some("tools/call") {
@@ -149,10 +197,18 @@ fn request_reads_vault(raw_json: &str) -> bool {
     )
 }
 
-fn extract_sanitized_request_id(raw_json: &str) -> Value {
-    serde_json::from_str::<Value>(raw_json.trim())
-        .ok()
-        .and_then(|v| v.as_object().and_then(|o| o.get("id").cloned()))
+#[cfg(test)]
+fn request_expects_response(raw_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json.trim()) else {
+        return true;
+    };
+    let wrapped = ZeroizingJsonValue(val);
+    parsed_expects_response(&wrapped.0)
+}
+
+fn extract_sanitized_id_from_value(val: &Value) -> Value {
+    val.as_object()
+        .and_then(|o| o.get("id").cloned())
         .and_then(|id| sanitize_jsonrpc_id(Some(id)))
         .unwrap_or(Value::Null)
 }
@@ -188,24 +244,58 @@ pub fn process_mcp_stream_synced<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> Result<(), String> {
+    let stamp_before = VaultDiskStamp::probe(data_dir).ok();
     let mut vault = Vault::open_readonly(data_dir)
         .map_err(|e| enforce_outbound_redaction(&format!("Failed to open ClipAegis vault: {e}")))?;
-    let mut last_stamp = VaultDiskStamp::probe(data_dir).ok();
+    let stamp_after = VaultDiskStamp::probe(data_dir).ok();
+    let mut last_stamp = if stamp_before.is_some() && stamp_before == stamp_after {
+        stamp_after
+    } else {
+        None
+    };
 
-    while let Some((framing, payload)) = read_next_frame(&mut reader)? {
-        if request_reads_vault(&payload) {
-            if let Err(sync_err) = sync_vault_from_disk(data_dir, &mut vault, &mut last_stamp) {
-                let req_id = extract_sanitized_request_id(&payload);
-                let err_env = finalize_outbound_envelope(jsonrpc_error(
-                    req_id,
-                    ERR_INTERNAL_ERROR,
-                    &sync_err,
+    while let Some((framing, raw_payload)) = read_next_frame(&mut reader)? {
+        let payload = Zeroizing::new(raw_payload);
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            let resp = finalize_outbound_envelope(jsonrpc_error(
+                Value::Null,
+                ERR_PARSE_ERROR,
+                "Empty JSON-RPC payload",
+            ));
+            write_frame(&mut writer, framing, &resp)?;
+            continue;
+        }
+
+        let parsed = match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => ZeroizingJsonValue(v),
+            Err(e) => {
+                let safe_err = enforce_outbound_redaction(&format!("Parse error: {e}"));
+                let resp = finalize_outbound_envelope(jsonrpc_error(
+                    Value::Null,
+                    ERR_PARSE_ERROR,
+                    &safe_err,
                 ));
-                write_frame(&mut writer, framing, &err_env)?;
+                write_frame(&mut writer, framing, &resp)?;
+                continue;
+            }
+        };
+
+        if parsed_reads_vault(&parsed.0) {
+            if let Err(sync_err) = sync_vault_from_disk(data_dir, &mut vault, &mut last_stamp) {
+                if parsed_expects_response(&parsed.0) {
+                    let req_id = extract_sanitized_id_from_value(&parsed.0);
+                    let err_env = finalize_outbound_envelope(jsonrpc_error(
+                        req_id,
+                        ERR_INTERNAL_ERROR,
+                        &sync_err,
+                    ));
+                    write_frame(&mut writer, framing, &err_env)?;
+                }
                 continue;
             }
         }
-        if let Some(response) = handle_jsonrpc_message(&mut vault, &payload) {
+        if let Some(response) = handle_parsed_jsonrpc_value(&mut vault, &parsed.0) {
             write_frame(&mut writer, framing, &response)?;
         }
     }
@@ -221,7 +311,8 @@ pub fn process_mcp_stream<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> Result<(), String> {
-    while let Some((framing, payload)) = read_next_frame(&mut reader)? {
+    while let Some((framing, raw_payload)) = read_next_frame(&mut reader)? {
+        let payload = Zeroizing::new(raw_payload);
         if let Some(response) = handle_jsonrpc_message(vault, &payload) {
             write_frame(&mut writer, framing, &response)?;
         }
@@ -246,8 +337,8 @@ pub fn handle_jsonrpc_message(vault: &mut Vault, raw_json: &str) -> Option<Strin
         )));
     }
 
-    let parsed: Value = match serde_json::from_str(trimmed) {
-        Ok(v) => v,
+    let parsed = match serde_json::from_str::<Value>(trimmed) {
+        Ok(v) => ZeroizingJsonValue(v),
         Err(e) => {
             let safe_err = enforce_outbound_redaction(&format!("Parse error: {e}"));
             return Some(finalize_outbound_envelope(jsonrpc_error(
@@ -258,6 +349,10 @@ pub fn handle_jsonrpc_message(vault: &mut Vault, raw_json: &str) -> Option<Strin
         }
     };
 
+    handle_parsed_jsonrpc_value(vault, &parsed.0)
+}
+
+fn handle_parsed_jsonrpc_value(vault: &mut Vault, parsed: &Value) -> Option<String> {
     let obj = match parsed.as_object() {
         Some(o) => o,
         None => {
@@ -406,71 +501,68 @@ fn is_system_profile_name(name: &str) -> bool {
 }
 
 fn scrub_json_escaped_user_paths(input: &str) -> String {
-    // Handles double-escaped (`C:\\Users\\John Smith\\...`) and quadruple-escaped
-    // (`C:\\\\Users\\\\John Smith\\\\...`) Windows paths inside serialized JSON,
-    // including `"`-terminated JSON string paths without trailing slashes.
+    // Handles double-escaped (`C:\\Users\\John Smith\\...`), quadruple-escaped
+    // (`C:\\\\Users\\\\John Smith\\\\...`), and arbitrary N-level escaped (`C:\\\\\\\\Users\\\\\\\\...`)
+    // Windows paths inside serialized JSON, including `"`-terminated JSON string paths without
+    // trailing slashes.
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let matched_sep: Option<&str> = if i + 15 <= bytes.len()
-            && bytes[i].is_ascii_alphabetic()
-            && &bytes[i + 1..i + 6] == b":\\\\\\\\"
-            && bytes[i + 6..i + 11].eq_ignore_ascii_case(b"users")
-            && &bytes[i + 11..i + 15] == b"\\\\\\\\"
-        {
-            Some("\\\\\\\\")
-        } else if i + 11 <= bytes.len()
-            && bytes[i].is_ascii_alphabetic()
-            && &bytes[i + 1..i + 4] == b":\\\\"
-            && bytes[i + 4..i + 9].eq_ignore_ascii_case(b"users")
-            && &bytes[i + 9..i + 11] == b"\\\\"
-        {
-            Some("\\\\")
-        } else {
-            None
-        };
+        if i + 11 <= bytes.len() && bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' {
+            let sep_start = i + 2;
+            let mut sep_end = sep_start;
+            while sep_end < bytes.len() && bytes[sep_end] == b'\\' {
+                sep_end += 1;
+            }
+            let sep_len = sep_end - sep_start;
+            if sep_len >= 2
+                && sep_end + 5 + sep_len <= bytes.len()
+                && bytes[sep_end..sep_end + 5].eq_ignore_ascii_case(b"users")
+                && bytes[sep_end + 5..sep_end + 5 + sep_len]
+                    .iter()
+                    .all(|&b| b == b'\\')
+            {
+                let drive = bytes[i] as char;
+                let sep = &input[sep_start..sep_end];
+                let user_start = sep_end + 5 + sep_len;
+                let rest = &input[user_start..];
 
-        if let Some(sep) = matched_sep {
-            let drive = bytes[i] as char;
-            let prefix_len = 1 + 1 + sep.len() + 5 + sep.len();
-            let user_start = i + prefix_len;
-            let rest = &input[user_start..];
+                let next_sep = rest.find(sep);
+                let next_quote = rest.find('"');
+                let (rel_end, emit_sep) = match (next_sep, next_quote) {
+                    (Some(s), Some(q)) if s < q => (Some(s), Some(sep)),
+                    (Some(s), None) => (Some(s), Some(sep)),
+                    (_, Some(q)) => (Some(q), None),
+                    (None, None) => (None, None),
+                };
 
-            let next_sep = rest.find(sep);
-            let next_quote = rest.find('"');
-            let (rel_end, emit_sep) = match (next_sep, next_quote) {
-                (Some(s), Some(q)) if s < q => (Some(s), Some(sep)),
-                (Some(s), None) => (Some(s), Some(sep)),
-                (_, Some(q)) => (Some(q), None),
-                (None, None) => (None, None),
-            };
-
-            if let Some(rel_end) = rel_end {
-                let username = &rest[..rel_end];
-                let valid_user = !username.is_empty()
-                    && !is_system_profile_name(username)
-                    && !username.contains('\\')
-                    && !username.contains('/')
-                    && !username.contains('"')
-                    && !username.contains('\n')
-                    && !username.contains('\r')
-                    && (!username.contains(' ') || username.chars().count() <= 64);
-                if valid_user {
-                    out.push(drive);
-                    out.push(':');
-                    out.push_str(sep);
-                    out.push_str("Users");
-                    out.push_str(sep);
-                    out.push_str("[USER]");
-                    if let Some(trailing) = emit_sep {
-                        out.push_str(trailing);
-                        i = user_start + rel_end + trailing.len();
-                    } else {
-                        i = user_start + rel_end;
+                if let Some(rel_end) = rel_end {
+                    let username = &rest[..rel_end];
+                    let valid_user = !username.is_empty()
+                        && !is_system_profile_name(username)
+                        && !username.contains('\\')
+                        && !username.contains('/')
+                        && !username.contains('"')
+                        && !username.contains('\n')
+                        && !username.contains('\r')
+                        && (!username.contains(' ') || username.chars().count() <= 64);
+                    if valid_user {
+                        out.push(drive);
+                        out.push(':');
+                        out.push_str(sep);
+                        out.push_str("Users");
+                        out.push_str(sep);
+                        out.push_str("[USER]");
+                        if let Some(trailing) = emit_sep {
+                            out.push_str(trailing);
+                            i = user_start + rel_end + trailing.len();
+                        } else {
+                            i = user_start + rel_end;
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
         }
@@ -580,10 +672,31 @@ fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'
     }
 }
 
+fn strip_line_ending(line: &str) -> &str {
+    let without_lf = line.strip_suffix('\n').unwrap_or(line);
+    without_lf.strip_suffix('\r').unwrap_or(without_lf)
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn looks_like_mcp_header_line(line: &str) -> bool {
+    let trimmed_start = line.trim_start();
+    if trimmed_start.starts_with('{') || trimmed_start.starts_with('[') {
+        return false;
+    }
+    strip_ascii_prefix_ignore_case(trimmed_start, "content-length").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed_start, "content-type").is_some()
+}
+
 fn read_next_frame<R: BufRead>(
     reader: &mut R,
 ) -> Result<Option<(TransportFraming, String)>, String> {
-    let mut line_bytes = Vec::with_capacity(256);
+    let mut line_bytes = Zeroizing::new(Vec::with_capacity(256));
 
     loop {
         let bytes_read = read_bounded_line_bytes(reader, &mut line_bytes, MAX_MCP_FRAME_BYTES)?;
@@ -593,19 +706,35 @@ fn read_next_frame<R: BufRead>(
 
         let line_str = std::str::from_utf8(&line_bytes)
             .map_err(|_| "MCP stream error: frame is not valid UTF-8".to_string())?;
-        let trimmed = line_str.trim();
-        if trimmed.is_empty() {
+        let line_no_eol = strip_line_ending(line_str);
+        if line_no_eol.trim().is_empty() {
             continue;
         }
 
-        let maybe_cl = strip_ascii_prefix_ignore_case(trimmed, "content-length:");
-        let is_ct_header = strip_ascii_prefix_ignore_case(trimmed, "content-type:").is_some();
-
-        if maybe_cl.is_some() || is_ct_header {
-            let mut content_len: Option<usize> = match maybe_cl {
-                Some(rest) => Some(parse_content_length_value(rest)?),
-                None => None,
+        if looks_like_mcp_header_line(line_no_eol) {
+            if line_no_eol.len() > MAX_MCP_HEADER_LINE_BYTES {
+                return Err(format!(
+                    "MCP header line exceeds maximum allowed size of {MAX_MCP_HEADER_LINE_BYTES} bytes"
+                ));
+            }
+            if line_no_eol.as_bytes()[0].is_ascii_whitespace() {
+                return Err(
+                    "Malformed MCP header: leading whitespace before header name".to_string(),
+                );
+            }
+            let Some((first_name, first_val)) = line_no_eol.split_once(':') else {
+                return Err("Malformed MCP header line: missing ':' separator".to_string());
             };
+            if !is_valid_header_name(first_name) {
+                return Err("Malformed MCP header name".to_string());
+            }
+
+            let mut content_len: Option<usize> =
+                if first_name.eq_ignore_ascii_case("content-length") {
+                    Some(parse_content_length_value(first_val)?)
+                } else {
+                    None
+                };
 
             let mut header_count = 1usize;
             loop {
@@ -622,46 +751,69 @@ fn read_next_frame<R: BufRead>(
                 }
                 let hdr_str = std::str::from_utf8(&line_bytes)
                     .map_err(|_| "MCP header is not valid UTF-8".to_string())?;
-                let hdr_trimmed = hdr_str.trim();
-                if hdr_trimmed.is_empty() {
+                // Strictly require an empty CRLF/LF line to terminate headers; whitespace-only
+                // lines like `"   \r\n"` must be rejected as malformed headers.
+                let hdr_no_eol = strip_line_ending(hdr_str);
+                if hdr_no_eol.is_empty() {
                     break;
                 }
-                let Some((hdr_name, _hdr_val)) = hdr_trimmed.split_once(':') else {
+                if hdr_no_eol.as_bytes()[0].is_ascii_whitespace() {
+                    return Err(
+                        "Malformed MCP header: leading whitespace before header name".to_string(),
+                    );
+                }
+                let Some((hdr_name, hdr_val)) = hdr_no_eol.split_once(':') else {
                     return Err("Malformed MCP header line: missing ':' separator".to_string());
                 };
-                if hdr_name.trim().is_empty()
-                    || !hdr_name
-                        .trim()
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                {
+                if !is_valid_header_name(hdr_name) {
                     return Err("Malformed MCP header name".to_string());
                 }
-                if let Some(rest) = strip_ascii_prefix_ignore_case(hdr_trimmed, "content-length:") {
+                if hdr_name.eq_ignore_ascii_case("content-length") {
                     if content_len.is_some() {
                         return Err(
                             "Duplicate Content-Length header rejected (framing ambiguity)"
                                 .to_string(),
                         );
                     }
-                    content_len = Some(parse_content_length_value(rest)?);
+                    content_len = Some(parse_content_length_value(hdr_val)?);
                 }
             }
 
             let validated_len = content_len
                 .ok_or_else(|| "Missing Content-Length header in MCP header block".to_string())?;
 
-            // Safe allocation: `validated_len` is strictly proven `1..=MAX_MCP_FRAME_BYTES` (16 MiB).
-            let mut body = vec![0u8; validated_len];
-            reader
-                .read_exact(&mut body)
-                .map_err(|e| enforce_outbound_redaction(&format!("MCP body read error: {e}")))?;
-            let payload = String::from_utf8(body)
-                .map_err(|_| "MCP frame body is not valid UTF-8".to_string())?;
+            // Progressive bounded read prevents pre-allocation amplification DoS (e.g. a 26-byte
+            // truncated `Content-Length: 16777216` header + EOF cannot force a 16 MiB allocation).
+            let mut body = Zeroizing::new(Vec::with_capacity(validated_len.min(64 * 1024)));
+            let mut chunk = Zeroizing::new([0u8; 16 * 1024]);
+            let mut remaining = validated_len;
+            while remaining > 0 {
+                let want = remaining.min(chunk.len());
+                let n = reader
+                    .read(&mut chunk[..want])
+                    .map_err(|e| enforce_outbound_redaction(&format!("MCP body read error: {e}")))?;
+                if n == 0 {
+                    return Err(
+                        "MCP body read error: unexpected EOF before Content-Length bytes"
+                            .to_string(),
+                    );
+                }
+                body.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            let raw_body = std::mem::take(&mut *body);
+            let payload = String::from_utf8(raw_body).map_err(|e| {
+                let mut invalid = e.into_bytes();
+                invalid.zeroize();
+                "MCP frame body is not valid UTF-8".to_string()
+            })?;
             return Ok(Some((TransportFraming::ContentLength, payload)));
         }
 
-        return Ok(Some((TransportFraming::Newline, trimmed.to_string())));
+        return Ok(Some((
+            TransportFraming::Newline,
+            line_no_eol.trim().to_string(),
+        )));
     }
 }
 
@@ -1501,6 +1653,23 @@ mod tests {
         let err2 = process_mcp_stream(&mut vault, Cursor::new(bad_hdr), &mut out)
             .expect_err("header line without ':' must be rejected");
         assert!(err2.contains("missing ':'"));
+
+        let space_before_colon = b"Content-Length: 2\r\nContent-Length : 2\r\n\r\n{}".to_vec();
+        let err3 = process_mcp_stream(&mut vault, Cursor::new(space_before_colon), &mut out)
+            .expect_err("whitespace before ':' in header name must be rejected");
+        assert!(err3.contains("Malformed MCP header name"));
+
+        // Verify JSON-escaped contextual secret in wire frame fails closed on write_frame
+        let escaped_wire = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"text\":\"{{\\\"MISTRAL_API_KEY\\\":\\\"{}\\\"}}\"}}}}",
+            "ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2"
+        );
+        let mut wire = Vec::new();
+        write_frame(&mut wire, TransportFraming::Newline, &escaped_wire)
+            .expect("fail-closed write_frame");
+        let written = String::from_utf8(wire).expect("utf8");
+        assert!(!written.contains("ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2"));
+        assert!(written.contains("[REDACTED:UNSANITIZABLE_CONTENT]"));
     }
 
     #[test]
@@ -1550,8 +1719,12 @@ mod tests {
             })
         );
         let mut out_empty = Vec::new();
-        process_mcp_stream_synced(dir.path(), Cursor::new(empty_req.into_bytes()), &mut out_empty)
-            .expect("empty synced stream");
+        process_mcp_stream_synced(
+            dir.path(),
+            Cursor::new(empty_req.into_bytes()),
+            &mut out_empty,
+        )
+        .expect("empty synced stream");
         assert!(
             !dir.path().join("master.key.dpapi").exists(),
             "read-only synced MCP must not create master.key.dpapi on empty dir"
@@ -1611,5 +1784,14 @@ mod tests {
             synced_vault.entries().is_empty(),
             "stale RAM entries must be zeroized on tampered-vault sync failure"
         );
+
+        // Notification (no `id`) targeting a vault-reading tool during tamper must NOT emit a response frame
+        let notif_payload = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": { "name": "list_recent_clips", "arguments": {} }
+        })
+        .to_string();
+        assert!(!request_expects_response(&notif_payload));
     }
 }
