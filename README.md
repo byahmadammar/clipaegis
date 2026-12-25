@@ -1,5 +1,10 @@
 <div align="center">
 
+<p>
+  <img src="assets/banner.svg" alt="ClipAegis - Encrypted Clipboard Vault and Zero-Leak MCP Firewall" width="100%" />
+</p>
+
+
 # ClipAegis
 
 **Let AI agents read your clipboard via MCP without ever leaking an API key, password, or local username.**

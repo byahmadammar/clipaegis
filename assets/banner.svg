@@ -1,0 +1,107 @@
+<svg id="svg-clipaegis-banner" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="svg-clipaegis-banner-title svg-clipaegis-banner-desc">
+  <title id="svg-clipaegis-banner-title">ClipAegis — Encrypted Clipboard Vault &amp; Zero-Leak MCP Firewall</title>
+  <desc id="svg-clipaegis-banner-desc">DPAPI + AES-256-GCM · 65-Rule Secret Firewall · Offline WinRT OCR</desc>
+  <rect width="1280" height="640" fill="#090E17"/>
+  <line x1="64" y1="0" x2="64" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="128" y1="0" x2="128" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="192" y1="0" x2="192" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="256" y1="0" x2="256" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="320" y1="0" x2="320" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="384" y1="0" x2="384" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="448" y1="0" x2="448" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="512" y1="0" x2="512" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="576" y1="0" x2="576" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="640" y1="0" x2="640" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="704" y1="0" x2="704" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="768" y1="0" x2="768" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="832" y1="0" x2="832" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="896" y1="0" x2="896" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="960" y1="0" x2="960" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="1024" y1="0" x2="1024" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="1088" y1="0" x2="1088" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="1152" y1="0" x2="1152" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="1216" y1="0" x2="1216" y2="640" stroke="#131D2E" stroke-width="1"/>
+  <line x1="0" y1="64" x2="1280" y2="64" stroke="#131D2E" stroke-width="1"/>
+  <line x1="0" y1="128" x2="1280" y2="128" stroke="#131D2E" stroke-width="1"/>
+  <line x1="0" y1="192" x2="1280" y2="192" stroke="#131D2E" stroke-width="1"/>
+  <line x1="0" y1="256" x2="1280" y2="256" stroke="#131D2E" stroke-width="1"/>
+  <line x1="0" y1="320" x2="1280" y2="320" stroke="#131D2E" stroke-width="1"/>
+  <line x1="0" y1="384" x2="1280" y2="384" stroke="#131D2E" stroke-width="1"/>
+  <line x1="0" y1="448" x2="1280" y2="448" stroke="#131D2E" stroke-width="1"/>
+  <line x1="0" y1="512" x2="1280" y2="512" stroke="#131D2E" stroke-width="1"/>
+  <line x1="0" y1="576" x2="1280" y2="576" stroke="#131D2E" stroke-width="1"/>
+  <path d="M 32 16 H 1248 L 1264 32 V 608 L 1248 624 H 32 L 16 608 V 32 Z" fill="none" stroke="#22324B" stroke-width="1.5"/>
+  <path d="M 32 16 H 88" stroke="#2DD4BF" stroke-width="3"/><path d="M 1192 624 H 1248" stroke="#2DD4BF" stroke-width="3"/>
+
+  <!-- Brand Lockup -->
+  <g transform="translate(64,72) scale(0.148438)"><path d="M 92 32 H 420 L 480 92 V 420 L 420 480 H 92 L 32 420 V 92 Z" fill="#0F1623" stroke="#22324B" stroke-width="10"/><path d="M 92 52 H 140 V 62 H 92 Z" fill="#2DD4BF"/>
+  <g id="svg-clipaegis-banner-emblem">
+    <path fill="#2DD4BF" fill-rule="evenodd" d="M 210 92 H 302 L 316 106 V 142 H 196 V 106 Z M 222 112 H 290 V 124 H 222 Z"/>
+    <path fill="#F1F5F9" d="M 152 126 H 184 V 150 H 160 L 152 158 V 292 L 256 378 L 360 292 V 158 L 352 150 H 328 V 126 H 360 L 384 150 V 304 L 256 410 L 128 304 V 150 Z"/>
+    <path fill="#F1F5F9" d="M 182 184 H 306 V 206 H 182 Z"/>
+    <path fill="#2DD4BF" fill-rule="evenodd" d="M 182 226 H 330 V 268 H 182 Z M 256 235 L 269 247 L 256 259 L 243 247 Z"/>
+    <path fill="#F1F5F9" d="M 182 288 H 276 V 310 H 182 Z"/>
+  </g></g>
+  <text x="158" y="108" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="30" font-weight="600" letter-spacing="-0.015em" fill="#F1F5F9">ClipAegis</text>
+  <rect x="158" y="120" width="68" height="22" rx="4" fill="#0A2628" stroke="#2DD4BF" stroke-width="1"/>
+  <text x="192" y="135" text-anchor="middle" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#2DD4BF">v1.1.0</text>
+  <text x="238" y="135" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#8698B1">by @byahmadammar</text>
+
+  <!-- Main Display Headline -->
+  <text x="64" y="244" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="40" font-weight="600" letter-spacing="-0.025em" fill="#F1F5F9">Encrypted Clipboard Vault</text>
+  <text x="64" y="300" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="40" font-weight="600" letter-spacing="-0.025em" fill="#F1F5F9">&amp; Zero-Leak MCP Firewall</text>
+
+  <!-- Technical Subtitle -->
+  <rect x="64" y="336" width="56" height="3" fill="#2DD4BF"/>
+  <text x="64" y="376" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="17.5" font-weight="400" fill="#9FB0C7">DPAPI + AES-256-GCM · 65-Rule Secret Firewall · Offline WinRT OCR</text>
+
+  <!-- Verified Capability Chips -->
+  <rect x="64" y="456" width="216" height="28" rx="4" fill="#162032" stroke="#22324B" stroke-width="1"/><rect x="76" y="467" width="6" height="6" fill="#2DD4BF"/><text x="90" y="474.5" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12.5" font-weight="500" fill="#F1F5F9">0 Disk Writes on Secrets</text><rect x="292" y="456" width="176" height="28" rx="4" fill="#162032" stroke="#22324B" stroke-width="1"/><rect x="304" y="467" width="6" height="6" fill="#2DD4BF"/><text x="318" y="474.5" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12.5" font-weight="500" fill="#F1F5F9">9.52 ms Panic Wipe</text><rect x="480" y="456" width="122" height="28" rx="4" fill="#162032" stroke="#22324B" stroke-width="1"/><rect x="492" y="467" width="6" height="6" fill="#2DD4BF"/><text x="506" y="474.5" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12.5" font-weight="500" fill="#F1F5F9">0-Leak MCP</text>
+
+  
+  <!-- Right Schematic: Zero-Leak Secret Firewall & Cryptographic Pipeline -->
+  <rect x="724" y="68" width="500" height="472" rx="12" fill="#0F1623" stroke="#22324B" stroke-width="1.5"/>
+  <rect x="724" y="68" width="500" height="44" rx="12" fill="#162032"/>
+  <rect x="724" y="100" width="500" height="12" fill="#162032"/>
+  <line x1="724" y1="112" x2="1224" y2="112" stroke="#22324B" stroke-width="1"/>
+  <rect x="742" y="83" width="10" height="10" rx="2" fill="#2DD4BF"/>
+  <text x="762" y="94" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="13" font-weight="500" fill="#F1F5F9">clipaegis · secret firewall pipeline</text>
+  <text x="1206" y="94" text-anchor="end" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#2DD4BF">65 rules</text>
+
+  <!-- Stage 1: Blocked Secret Interception -->
+  <rect x="744" y="132" width="460" height="96" rx="8" fill="#090E17" stroke="#F87171" stroke-width="1.2"/>
+  <rect x="758" y="146" width="116" height="22" rx="4" fill="#2A1215"/>
+  <text x="816" y="161" text-anchor="middle" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#F87171">Secret blocked</text>
+  <text x="1190" y="161" text-anchor="end" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="11.5" fill="#8698B1">0 disk writes · 30s clear</text>
+  <text x="758" y="190" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12.5" fill="#9FB0C7">sk-proj-••••••••••••••••••••••••</text>
+  <text x="758" y="212" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#2DD4BF">Ctrl+Shift+R  -&gt;  [REDACTED:OPENAI_KEY]</text>
+
+  <!-- Flow Connector -->
+  <line x1="974" y1="228" x2="974" y2="252" stroke="#22324B" stroke-width="2"/>
+  <polygon points="969,248 979,248 974,256" fill="#2DD4BF"/>
+
+  <!-- Stage 2: Cryptographic Vault -->
+  <rect x="744" y="258" width="460" height="122" rx="8" fill="#090E17" stroke="#1A263A" stroke-width="1"/>
+  <text x="760" y="284" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" font-weight="600" fill="#F1F5F9">Hardware-bound portable vault</text>
+  <text x="1188" y="284" text-anchor="end" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="11.5" fill="#2DD4BF">CAEGIS01 AAD</text>
+  <line x1="760" y1="296" x2="1188" y2="296" stroke="#1A263A" stroke-width="1"/>
+  <text x="760" y="320" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#9FB0C7">Key Wrap   : Windows DPAPI (256-bit CSPRNG)</text>
+  <text x="760" y="342" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#9FB0C7">Cipher     : AES-256-GCM · fresh 96-bit nonce</text>
+  <text x="760" y="364" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#9FB0C7">Panic Wipe : 9.52 ms · 78/78 tests passing</text>
+
+  <!-- Flow Connector -->
+  <line x1="974" y1="380" x2="974" y2="404" stroke="#22324B" stroke-width="2"/>
+  <polygon points="969,400 979,400 974,408" fill="#2DD4BF"/>
+
+  <!-- Stage 3: Fail-Closed MCP Gate -->
+  <rect x="744" y="410" width="460" height="108" rx="8" fill="#0A2628" stroke="#2DD4BF" stroke-width="1.2"/>
+  <text x="760" y="434" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" font-weight="600" fill="#2DD4BF">$ clipaegis mcp · fail-closed redaction gate</text>
+  <text x="760" y="458" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#F1F5F9">C:\Users\[USER]\project  +  [REDACTED]</text>
+  <text x="760" y="480" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#9FB0C7">0 raw secret bytes over stdio · Offline WinRT OCR</text>
+  <text x="760" y="502" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, 'IBM Plex Sans Arabic', 'Segoe UI', ui-monospace, monospace" font-size="11.5" fill="#8698B1">MCP 2024-11-05 .. 2025-11-25 · EN / العربية RTL</text>
+
+  <!-- Bottom Calibration Footer -->
+  <line x1="64" y1="572" x2="1216" y2="572" stroke="#1A263A" stroke-width="1"/>
+  <text x="64" y="600" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="13" fill="#8698B1">github.com/byahmadammar/clipaegis</text>
+  <text x="1216" y="600" text-anchor="end" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="13" fill="#8698B1">MIT · Pure Rust · Windows 11 x64</text>
+</svg>

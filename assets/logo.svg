@@ -1,0 +1,13 @@
+<svg id="svg-clipaegis-dark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="svg-clipaegis-dark-title">
+  <title id="svg-clipaegis-dark-title">ClipAegis Logo</title>
+  <path fill="#0F1623" stroke="#22324B" stroke-width="6" d="M 92 32 H 420 L 480 92 V 420 L 420 480 H 92 L 32 420 V 92 Z"/>
+  <path fill="none" stroke="#22324B" stroke-width="2" opacity="0.55" d="M 100 48 H 412 L 464 100 V 412 L 412 464 H 100 L 48 412 V 100 Z"/>
+  <path fill="#2DD4BF" d="M 92 48 H 132 V 56 H 92 Z"/>
+  <g id="svg-clipaegis-dark-emblem">
+    <path fill="#2DD4BF" fill-rule="evenodd" d="M 210 92 H 302 L 316 106 V 142 H 196 V 106 Z M 222 112 H 290 V 124 H 222 Z"/>
+    <path fill="#F1F5F9" d="M 152 126 H 184 V 150 H 160 L 152 158 V 292 L 256 378 L 360 292 V 158 L 352 150 H 328 V 126 H 360 L 384 150 V 304 L 256 410 L 128 304 V 150 Z"/>
+    <path fill="#F1F5F9" d="M 182 184 H 306 V 206 H 182 Z"/>
+    <path fill="#2DD4BF" fill-rule="evenodd" d="M 182 226 H 330 V 268 H 182 Z M 256 235 L 269 247 L 256 259 L 243 247 Z"/>
+    <path fill="#F1F5F9" d="M 182 288 H 276 V 310 H 182 Z"/>
+  </g>
+</svg>
