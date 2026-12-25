@@ -422,10 +422,8 @@ mod tests {
 
     #[test]
     fn stage3_redteam_instance_mutex_name_invariant_before_and_after_dir_creation() {
-        let base = std::env::temp_dir().join(format!(
-            "clipaegis-mutex-invariant-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("clipaegis-mutex-invariant-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("create base");
 

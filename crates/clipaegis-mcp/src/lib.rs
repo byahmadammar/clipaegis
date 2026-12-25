@@ -789,9 +789,9 @@ fn read_next_frame<R: BufRead>(
             let mut remaining = validated_len;
             while remaining > 0 {
                 let want = remaining.min(chunk.len());
-                let n = reader
-                    .read(&mut chunk[..want])
-                    .map_err(|e| enforce_outbound_redaction(&format!("MCP body read error: {e}")))?;
+                let n = reader.read(&mut chunk[..want]).map_err(|e| {
+                    enforce_outbound_redaction(&format!("MCP body read error: {e}"))
+                })?;
                 if n == 0 {
                     return Err(
                         "MCP body read error: unexpected EOF before Content-Length bytes"

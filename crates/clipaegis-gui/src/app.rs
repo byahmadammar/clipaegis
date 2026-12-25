@@ -2311,8 +2311,10 @@ impl ClipAegisApp {
                                         }
                                     }
 
-                                    let diff_secs =
-                                        safe_elapsed_secs(Utc::now().timestamp_millis(), entry.updated_at_ms);
+                                    let diff_secs = safe_elapsed_secs(
+                                        Utc::now().timestamp_millis(),
+                                        entry.updated_at_ms,
+                                    );
                                     let time_tokens = i18n::relative_time_tokens(diff_secs, ar);
                                     render_bidi_muted_tokens(ui, &time_tokens, ar);
                                 });
@@ -3236,8 +3238,10 @@ pub(crate) fn compute_secret_alert_deadlines(
     active_auto_clear: bool,
 ) -> (u64, Option<Instant>, Instant) {
     let clamped_secs = clear_secs.min(MAX_UI_AUTO_CLEAR_SECS);
-    let auto_clear_at = active_auto_clear
-        .then(|| now.checked_add(Duration::from_secs(clamped_secs)).unwrap_or(now));
+    let auto_clear_at = active_auto_clear.then(|| {
+        now.checked_add(Duration::from_secs(clamped_secs))
+            .unwrap_or(now)
+    });
     let expires_at = now
         .checked_add(Duration::from_secs(clamped_secs.max(8)))
         .unwrap_or(now);

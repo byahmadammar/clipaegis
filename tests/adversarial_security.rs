@@ -1646,7 +1646,13 @@ fn stage3_redteam_double_encoded_json_split_tokens_and_url_brackets_cannot_bypas
         "expected >=5 matches across JSON \\n/\\t-prefixed secrets, got {ml_hits:?}"
     );
     let ml_out = enforce_outbound_redaction(&json_multiline);
-    for leaked in [&oai, &ghp, &aws, &db_pw.to_string(), &"4532-0151-1283-0366".to_string()] {
+    for leaked in [
+        &oai,
+        &ghp,
+        &aws,
+        &db_pw.to_string(),
+        &"4532-0151-1283-0366".to_string(),
+    ] {
         assert!(
             !ml_out.contains(leaked.as_str()),
             "JSON \\n-prefixed secret '{leaked}' leaked: {ml_out}"
@@ -1676,15 +1682,35 @@ fn stage3_redteam_double_encoded_json_split_tokens_and_url_brackets_cannot_bypas
     let json_otp = r#"{"otp": "482910"}"#;
 
     for (label, sample, needle) in [
-        ("dbl_mistral", dbl_mistral, "ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2"),
+        (
+            "dbl_mistral",
+            dbl_mistral,
+            "ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2",
+        ),
         ("go_sas", go_sas, "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
-        ("unicode_esc_oai", unicode_esc_oai, "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"),
-        ("json_zwsp_oai", json_zwsp_oai, "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"),
+        (
+            "unicode_esc_oai",
+            unicode_esc_oai,
+            "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ",
+        ),
+        (
+            "json_zwsp_oai",
+            json_zwsp_oai,
+            "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ",
+        ),
         ("json_homoglyph_aws", json_homoglyph_aws, "IOSFODNN7REALKEY"),
-        ("json_dash_oai", json_dash_oai, "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"),
+        (
+            "json_dash_oai",
+            json_dash_oai,
+            "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ",
+        ),
         ("slash_esc_azure", slash_esc_azure, "UvWxYz0123456789"),
         ("slash_esc_db", slash_esc_db, "Sup3rS3cr3t99!"),
-        ("dbl_esc_pem", dbl_esc_pem.as_str(), "secretDoubleEscapedPemTail99"),
+        (
+            "dbl_esc_pem",
+            dbl_esc_pem.as_str(),
+            "secretDoubleEscapedPemTail99",
+        ),
         ("json_otp", json_otp, "482910"),
     ] {
         assert!(
@@ -1731,20 +1757,42 @@ fn stage3_redteam_double_encoded_json_split_tokens_and_url_brackets_cannot_bypas
     // 4. Triple-escaped JSON paths, JSON `\u005c` paths, and URL tracking cleanup with `[USER]` & IPv6 `[::1]`
     let triple_json_path = r#"{"p":"C:\\\\\\\\Users\\\\\\\\alice\\\\\\\\secret.env","u":"C:\u005cUsers\u005cbob\u005c.env","u2":"C:\\\u0055sers\\carol\\a.env"}"#;
     let tp_out = enforce_outbound_redaction(triple_json_path);
-    assert!(!tp_out.contains("alice"), "triple-escaped path leaked alice: {tp_out}");
-    assert!(!tp_out.contains("bob"), "unicode-escaped path leaked bob: {tp_out}");
-    assert!(!tp_out.contains("carol"), "unicode-escaped Users prefix leaked carol: {tp_out}");
+    assert!(
+        !tp_out.contains("alice"),
+        "triple-escaped path leaked alice: {tp_out}"
+    );
+    assert!(
+        !tp_out.contains("bob"),
+        "unicode-escaped path leaked bob: {tp_out}"
+    );
+    assert!(
+        !tp_out.contains("carol"),
+        "unicode-escaped Users prefix leaked carol: {tp_out}"
+    );
 
-    let url_with_user_path = "https://example.com/err?file=C:/Users/alice/app.rs&utm_source=ci&id=42";
+    let url_with_user_path =
+        "https://example.com/err?file=C:/Users/alice/app.rs&utm_source=ci&id=42";
     let uwup_out = enforce_outbound_redaction(url_with_user_path);
-    assert!(!uwup_out.contains("alice"), "URL path leaked alice: {uwup_out}");
-    assert!(!uwup_out.contains("utm_source"), "URL tracking leaked after [USER]: {uwup_out}");
+    assert!(
+        !uwup_out.contains("alice"),
+        "URL path leaked alice: {uwup_out}"
+    );
+    assert!(
+        !uwup_out.contains("utm_source"),
+        "URL tracking leaked after [USER]: {uwup_out}"
+    );
     assert!(uwup_out.contains("id=42"));
 
     let ipv6_auth_url = "https://deploy:Hunt3r2Prod!@[::1]:8080/api?utm_source=ci&id=7";
     let ipv6_out = enforce_outbound_redaction(ipv6_auth_url);
-    assert!(!ipv6_out.contains("Hunt3r2Prod!"), "IPv6 auth pw leaked: {ipv6_out}");
-    assert!(!ipv6_out.contains("utm_source"), "IPv6 URL tracking leaked after @[::1]: {ipv6_out}");
+    assert!(
+        !ipv6_out.contains("Hunt3r2Prod!"),
+        "IPv6 auth pw leaked: {ipv6_out}"
+    );
+    assert!(
+        !ipv6_out.contains("utm_source"),
+        "IPv6 URL tracking leaked after @[::1]: {ipv6_out}"
+    );
     assert!(ipv6_out.contains("id=7"));
 
     let stealth_scheme_url = "htt\u{200D}ps://ex\u{E0020}ample.com/docs?utm_source=x&id=9";
@@ -1773,7 +1821,8 @@ fn stage3_redteam_mcp_header_smuggling_whitespace_terminator_and_prealloc_dos() 
 
     // 2. Leading whitespace before Content-Length on line 1 must be rejected (no smuggling)
     let leading_ws =
-        b"  Content-Length: 43\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec();
+        b"  Content-Length: 43\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
+            .to_vec();
     let mut out2 = Vec::new();
     assert!(
         process_mcp_stream(&mut vault, Cursor::new(leading_ws), &mut out2).is_err(),
@@ -1781,7 +1830,8 @@ fn stage3_redteam_mcp_header_smuggling_whitespace_terminator_and_prealloc_dos() 
     );
 
     // 3. Whitespace-only line inside header block must NOT terminate headers
-    let ws_term = b"Content-Length: 42\r\n   \r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".to_vec();
+    let ws_term =
+        b"Content-Length: 42\r\n   \r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".to_vec();
     let mut out3 = Vec::new();
     assert!(
         process_mcp_stream(&mut vault, Cursor::new(ws_term), &mut out3).is_err(),
@@ -1833,4 +1883,3 @@ fn stage3_redteam_mcp_header_smuggling_whitespace_terminator_and_prealloc_dos() 
         "\\n-prefixed OpenAI key leaked over MCP: {out6_str}"
     );
 }
-

@@ -214,9 +214,7 @@ impl ExclusionList {
             "Failed to stage excluded processes file: temporary name collision".to_owned()
         })?;
 
-        let write_res = file
-            .write_all(&bytes)
-            .and_then(|()| file.sync_all());
+        let write_res = file.write_all(&bytes).and_then(|()| file.sync_all());
         drop(file);
         if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp);

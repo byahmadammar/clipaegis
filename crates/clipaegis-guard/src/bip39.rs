@@ -489,8 +489,9 @@ fn scan_inline_numbered_and_delimited_line<'a>(
             let mut seg_start = 0usize;
             for (rel_idx, ch) in tok.word.char_indices() {
                 if ch == '-' {
-                    let cand = tok.word[seg_start..rel_idx]
-                        .trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '.'));
+                    let cand = tok.word[seg_start..rel_idx].trim_matches(|c| {
+                        matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '.')
+                    });
                     if is_bip39_word(cand) {
                         let lead = tok.word[seg_start..rel_idx].find(cand).unwrap_or(0);
                         hyphen_run.push(WordSpan {
@@ -505,8 +506,9 @@ fn scan_inline_numbered_and_delimited_line<'a>(
                     seg_start = rel_idx + 1;
                 }
             }
-            let tail = tok.word[seg_start..]
-                .trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '.'));
+            let tail = tok.word[seg_start..].trim_matches(|c| {
+                matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '.')
+            });
             if is_bip39_word(tail) {
                 let lead = tok.word[seg_start..].find(tail).unwrap_or(0);
                 hyphen_run.push(WordSpan {

@@ -156,9 +156,7 @@ fn is_url_stop_char(ch: char) -> bool {
 }
 
 fn matches_http_scheme_skipping_invisibles(slice: &str) -> bool {
-    let mut chars = slice
-        .chars()
-        .filter(|&c| !is_url_homograph_zero_width(c));
+    let mut chars = slice.chars().filter(|&c| !is_url_homograph_zero_width(c));
     let Some(c0) = chars.next() else {
         return false;
     };
@@ -221,7 +219,9 @@ fn find_next_http_scheme(haystack: &str) -> Option<usize> {
     }
 
     for (idx, ch) in haystack.char_indices() {
-        if ch.eq_ignore_ascii_case(&'h') && matches_http_scheme_skipping_invisibles(&haystack[idx..]) {
+        if ch.eq_ignore_ascii_case(&'h')
+            && matches_http_scheme_skipping_invisibles(&haystack[idx..])
+        {
             return Some(idx);
         }
     }
@@ -621,9 +621,7 @@ fn scrub_obfuscated_user_paths_via_view(text: &str, decode_escapes: bool) -> Str
                 )
             });
             if has_conj || raw_u.chars().count() > 64 {
-                raw_u
-                    .find(' ')
-                    .map_or(u.end(), |sp| u.start() + sp)
+                raw_u.find(' ').map_or(u.end(), |sp| u.start() + sp)
             } else {
                 u.end()
             }

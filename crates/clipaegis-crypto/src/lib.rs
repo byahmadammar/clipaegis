@@ -1927,7 +1927,10 @@ mod tests {
         assert_eq!(vault.entries()[0].text, "precious original clip");
 
         let del_res = vault.delete_entry(&first.id);
-        assert!(del_res.is_err(), "delete must fail while vault.aegis is locked");
+        assert!(
+            del_res.is_err(),
+            "delete must fail while vault.aegis is locked"
+        );
         assert_eq!(vault.entries().len(), 1);
         assert_eq!(vault.entries()[0].text, "precious original clip");
     }
@@ -1986,7 +1989,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "stray .tmp files leaked: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "stray .tmp files leaked: {leftovers:?}"
+        );
     }
 
     #[test]
