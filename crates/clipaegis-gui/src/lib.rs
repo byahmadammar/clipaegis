@@ -340,6 +340,17 @@ mod tests {
         assert_eq!(reloaded.len(), default_len);
         assert!(reloaded.matches_process("Bitwarden.exe"));
         assert!(!reloaded.matches_process("signal.exe"));
+
+        // Oversized (>256 KiB) excluded_processes.json must safely fall back to built-in defaults.
+        let oversized_dir = tempfile::tempdir().expect("oversized tempdir");
+        std::fs::write(
+            ExclusionList::file_path(oversized_dir.path()),
+            vec![b' '; 300 * 1024],
+        )
+        .expect("write oversized exclusions");
+        let fallback = ExclusionList::load_from_dir(oversized_dir.path());
+        assert_eq!(fallback.len(), default_len);
+        assert!(fallback.matches_process("Bitwarden.exe"));
     }
 
     #[test]

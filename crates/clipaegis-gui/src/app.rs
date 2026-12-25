@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -12,16 +13,18 @@ use clipaegis_guard::{
     scan_secrets, search_score, FirewallDecision,
 };
 use clipaegis_win::{
-    clear_clipboard_now, current_external_foreground_hwnd, read_clipboard_text_for_paste,
-    read_current_clipboard, restore_focus_and_autopaste, run_offline_ocr_rgba,
-    schedule_secret_auto_clear, start_listener_thread, write_clipboard_text, ClipboardSnapshot,
-    HotkeyAction, ListenerHandle, WinEvent,
+    clear_clipboard_now, current_external_foreground_hwnd,
+    read_clipboard_text_for_paste_with_exclusions, read_current_clipboard_with_exclusions,
+    restore_focus_and_autopaste, run_offline_ocr_rgba, schedule_secret_auto_clear,
+    start_listener_thread, write_clipboard_text, ClipboardSnapshot, HotkeyAction, ListenerHandle,
+    WinEvent,
 };
 use egui::{
     Align, Button, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Layout, Margin,
     Modifiers, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
     TextureOptions, Ui, Vec2, ViewportCommand,
 };
+use zeroize::Zeroize;
 
 use crate::demo::{demo_secret_banner, ClipFilter, DemoCaptureController, SecretShieldBanner};
 use crate::exclusions::{is_builtin_excluded_process, ExclusionError, ExclusionList};
@@ -75,6 +78,23 @@ fn search_input_id() -> Id {
     Id::unique("aegis_search_input")
 }
 
+struct CachedInspectorDiff {
+    entry_id: String,
+    sha256_hex: String,
+    cleaned: String,
+    redacted: String,
+    secret_hits_count: usize,
+}
+
+impl Drop for CachedInspectorDiff {
+    fn drop(&mut self) {
+        self.entry_id.zeroize();
+        self.sha256_hex.zeroize();
+        self.cleaned.zeroize();
+        self.redacted.zeroize();
+    }
+}
+
 pub struct ClipAegisApp {
     vault: Vault,
     data_dir: Option<PathBuf>,
@@ -92,6 +112,8 @@ pub struct ClipAegisApp {
     secret_alert: Option<ActiveSecretAlert>,
     toast: Option<ToastNotice>,
     textures: HashMap<String, TextureHandle>,
+    scrubbable_cache: HashMap<String, (String, bool)>,
+    inspector_cache: Option<CachedInspectorDiff>,
     listener_rx: Option<Receiver<WinEvent>>,
     _listener_handle: Option<ListenerHandle>,
     last_external_hwnd: Option<isize>,
@@ -133,6 +155,8 @@ impl ClipAegisApp {
             secret_alert: None,
             toast: None,
             textures: HashMap::new(),
+            scrubbable_cache: HashMap::new(),
+            inspector_cache: None,
             listener_rx,
             _listener_handle: listener_handle,
             last_external_hwnd: current_external_foreground_hwnd(),
@@ -173,6 +197,8 @@ impl ClipAegisApp {
             }),
             toast: None,
             textures: HashMap::new(),
+            scrubbable_cache: HashMap::new(),
+            inspector_cache: None,
             listener_rx: None,
             _listener_handle: None,
             last_external_hwnd: None,
@@ -382,7 +408,9 @@ impl ClipAegisApp {
             return;
         }
 
-        let snapshot = match read_current_clipboard() {
+        let snapshot = match read_current_clipboard_with_exclusions(|app| {
+            self.exclusions.matches_process(app)
+        }) {
             Ok(s) => s,
             Err(_) => return,
         };
@@ -440,6 +468,9 @@ impl ClipAegisApp {
                         auto_clear_clipboard,
                     } => {
                         // NEVER persist secrets to disk (0 disk writes for secret payload)
+                        // and immediately zeroize the rejected secret buffer in RAM.
+                        let mut blocked_text = text;
+                        blocked_text.zeroize();
                         let (rule_name, preview) = matches.first().map_or_else(
                             || ("Sensitive Secret".to_owned(), "***".to_owned()),
                             |m| (m.rule_id.clone(), m.masked_preview.clone()),
@@ -458,7 +489,10 @@ impl ClipAegisApp {
                             .vault
                             .insert_text(text, kind, source, Vec::new(), false)
                         {
-                            Ok(Some(entry)) => self.selected_id = Some(entry.id.clone()),
+                            Ok(Some(entry)) => {
+                                self.selected_id = Some(entry.id.clone());
+                                self.prune_entry_caches();
+                            }
                             Ok(None) => {}
                             Err(err) => self
                                 .show_toast(format!("Vault save blocked: {err}"), ACCENT_CRIMSON),
@@ -469,8 +503,8 @@ impl ClipAegisApp {
             ClipboardSnapshot::ImageRgba {
                 width,
                 height,
-                rgba,
-                png_bytes,
+                mut rgba,
+                mut png_bytes,
                 source_app,
                 seq_no,
             } => {
@@ -478,6 +512,8 @@ impl ClipAegisApp {
                     .as_deref()
                     .is_some_and(|app| self.exclusions.matches_process(app))
                 {
+                    rgba.zeroize();
+                    png_bytes.zeroize();
                     let app_name = source_app.as_deref().unwrap_or("Windows");
                     let msg = if self.is_arabic() {
                         format!("تم استبعاد التطبيق ({app_name}) | 0 كتابة على القرص")
@@ -489,9 +525,12 @@ impl ClipAegisApp {
                 }
 
                 let source = source_app.unwrap_or_else(|| "SnippingTool.exe".to_owned());
-                let ocr = run_offline_ocr_rgba(width, height, &rgba, self.is_arabic());
+                let mut ocr = run_offline_ocr_rgba(width, height, &rgba, self.is_arabic());
+                rgba.zeroize();
                 let secret_hits = scan_secrets(&ocr.text);
                 if !secret_hits.is_empty() {
+                    ocr.text.zeroize();
+                    png_bytes.zeroize();
                     let first = &secret_hits[0];
                     self.raise_secret_alert(
                         format!("OCR {}", first.rule_id),
@@ -517,21 +556,28 @@ impl ClipAegisApp {
                     source,
                     vec!["ocr".to_owned()],
                 ) {
-                    Ok(Some(entry)) => self.selected_id = Some(entry.id.clone()),
+                    Ok(Some(entry)) => {
+                        self.selected_id = Some(entry.id.clone());
+                        self.prune_entry_caches();
+                    }
                     Ok(None) => {}
                     Err(err) => {
                         self.show_toast(format!("Vault save blocked: {err}"), ACCENT_CRIMSON);
                     }
                 }
+                png_bytes.zeroize();
             }
         }
     }
 
     fn handle_hotkey_paste_redacted(&mut self) {
         let ar = self.is_arabic();
-        match read_clipboard_text_for_paste() {
-            Ok(Some(raw)) if !raw.is_empty() => {
+        match read_clipboard_text_for_paste_with_exclusions(|app| {
+            self.exclusions.matches_process(app)
+        }) {
+            Ok(Some(mut raw)) if !raw.is_empty() => {
                 let redacted = sanitize_and_redact(&raw);
+                raw.zeroize();
                 let target = self.last_external_hwnd;
                 match restore_focus_and_autopaste(target, &redacted) {
                     Ok(dur) => {
@@ -581,6 +627,8 @@ impl ClipAegisApp {
             Ok(dur) => {
                 let _ = clear_clipboard_now();
                 self.textures.clear();
+                self.scrubbable_cache.clear();
+                self.inspector_cache = None;
                 self.selected_id = None;
                 self.secret_alert = None;
                 let ms = dur.as_secs_f64() * 1000.0;
@@ -677,6 +725,14 @@ impl ClipAegisApp {
             }
             ClipAction::Delete => {
                 self.textures.remove(&entry.id);
+                self.scrubbable_cache.remove(&entry.id);
+                if self
+                    .inspector_cache
+                    .as_ref()
+                    .is_some_and(|c| c.entry_id == entry.id)
+                {
+                    self.inspector_cache = None;
+                }
                 if self.vault.delete_entry(&entry.id).unwrap_or(false) {
                     self.selected_id = self.vault.entries().first().map(|e| e.id.clone());
                     let msg = if ar {
@@ -890,6 +946,60 @@ impl ClipAegisApp {
         }
     }
 
+    fn prune_entry_caches(&mut self) {
+        self.textures
+            .retain(|id, _| self.vault.get_by_id(id).is_some());
+        self.scrubbable_cache
+            .retain(|id, _| self.vault.get_by_id(id).is_some());
+        if self
+            .inspector_cache
+            .as_ref()
+            .is_some_and(|c| self.vault.get_by_id(&c.entry_id).is_none())
+        {
+            self.inspector_cache = None;
+        }
+    }
+
+    fn entry_is_scrubbable(&mut self, entry: &ClipEntry) -> bool {
+        if let Some((cached_hash, scrubbable)) = self.scrubbable_cache.get(&entry.id) {
+            if cached_hash == &entry.sha256_hex {
+                return *scrubbable;
+            }
+        }
+        let scrubbable = sanitize_and_redact(&entry.text) != entry.text;
+        self.scrubbable_cache
+            .insert(entry.id.clone(), (entry.sha256_hex.clone(), scrubbable));
+        scrubbable
+    }
+
+    fn get_or_compute_inspector_diff(&mut self, entry: &ClipEntry) -> (&str, &str, usize) {
+        let hit = self
+            .inspector_cache
+            .as_ref()
+            .is_some_and(|c| c.entry_id == entry.id && c.sha256_hex == entry.sha256_hex);
+        if !hit {
+            let cleaned = clean_tracking_urls(&entry.text);
+            let redacted = sanitize_and_redact(&entry.text);
+            let secret_hits_count = scan_secrets(&entry.text).len();
+            self.inspector_cache = Some(CachedInspectorDiff {
+                entry_id: entry.id.clone(),
+                sha256_hex: entry.sha256_hex.clone(),
+                cleaned,
+                redacted,
+                secret_hits_count,
+            });
+        }
+        let cached = self
+            .inspector_cache
+            .as_ref()
+            .expect("inspector_cache populated above");
+        (
+            cached.cleaned.as_str(),
+            cached.redacted.as_str(),
+            cached.secret_hits_count,
+        )
+    }
+
     fn get_or_decode_texture(
         &mut self,
         ctx: &egui::Context,
@@ -900,8 +1010,15 @@ impl ClipAegisApp {
         }
         let b64 = entry.image_png_b64.as_ref()?;
         let png_bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-        let dyn_img =
-            image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png).ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(256 * 1024 * 1024);
+
+        let mut reader =
+            image::ImageReader::with_format(Cursor::new(&png_bytes), image::ImageFormat::Png);
+        reader.limits(limits);
+        let dyn_img = reader.decode().ok()?;
         let rgba = dyn_img.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
@@ -2074,8 +2191,8 @@ impl ClipAegisApp {
                                     TEXT_SECONDARY,
                                 );
 
-                                // Check if clip contains scrubbable paths, trackers, or patterns
-                                if sanitize_and_redact(&entry.text) != entry.text {
+                                // Check cached scrubbability (O(1) per frame instead of rescanning every card)
+                                if self.entry_is_scrubbable(entry) {
                                     if ar {
                                         render_bidi_pill_badge(
                                             ui,
@@ -2452,12 +2569,11 @@ impl ClipAegisApp {
                             ui.add_space(10.0);
                         }
 
-                        // Live Smart Paste Sanitizer Diff Pane
-                        let cleaned = clean_tracking_urls(&entry.text);
-                        let redacted = sanitize_and_redact(&entry.text);
+                        // Live Smart Paste Sanitizer Diff Pane (cached per entry hash)
+                        let (cleaned, redacted, secret_hits_count) =
+                            self.get_or_compute_inspector_diff(entry);
                         let url_changed = cleaned != entry.text;
                         let redact_changed = redacted != entry.text;
-                        let secret_hits = scan_secrets(&entry.text);
 
                         ui.horizontal(|ui| {
                             let r = icons::icon_slot(ui, 16.0);
@@ -2468,8 +2584,8 @@ impl ClipAegisApp {
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             );
-                            if !secret_hits.is_empty() {
-                                let count_str = secret_hits.len().to_string();
+                            if secret_hits_count > 0 {
+                                let count_str = secret_hits_count.to_string();
                                 render_bidi_pill_badge(
                                     ui,
                                     &[&count_str, s.secrets_scrubbed_label],
@@ -2529,7 +2645,7 @@ impl ClipAegisApp {
                                 BORDER_SUBTLE
                             },
                             Color32::from_rgb(0x0B, 0x16, 0x24),
-                            &cleaned,
+                            cleaned,
                             true,
                             ar,
                         );
@@ -2546,7 +2662,7 @@ impl ClipAegisApp {
                                 BORDER_SUBTLE
                             },
                             Color32::from_rgb(0x0A, 0x1D, 0x1B),
-                            &redacted,
+                            redacted,
                             true,
                             ar,
                         );

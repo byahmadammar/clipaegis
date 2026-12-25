@@ -424,13 +424,14 @@ fn scrub_user_paths(text: &str) -> String {
             .into_owned();
     }
 
-    // 1. JSON-escaped Windows double-backslash paths: `C:\\Users\\<username>`
+    // 1. JSON-escaped Windows double-backslash paths (`C:\\Users\\<username>`,
+    // `\\\\?\\C:\\Users\\<username>`, and JSON-escaped SMB/UNC `\\\\HOST\\C$\\Users\\<username>`).
     // Supports space-containing usernames (<= 64 chars) terminated by `\\`, JSON escape,
     // closing quote/delimiter, CR, or end-of-line / end-of-text.
     if has_users && current.contains("\\\\") {
         let win_dbl = WIN_DBL_RE.get_or_init(|| {
             Regex::new(
-                r#"(?i)((?:\\\\\\\\\?\\\\)?[A-Z]:\\\\Users\\\\)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)(\\\\|\\[nrt"']|\r|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)((?:\\\\)?))"#,
+                r#"(?i)((?:\\\\\\\\\?\\\\)?[A-Z]:\\\\Users\\\\|\\\\\\\\[^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+\\\\(?:[A-Z]\$\\\\)?Users\\\\)(?:([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)+)(\\\\|\\[nrt"']|\r|["'`),;\]\}>]|(?m:$))|([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)((?:\\\\)?))"#,
             )
             .expect("valid WIN_DBL_RE")
         });

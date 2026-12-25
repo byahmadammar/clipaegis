@@ -8,3 +8,4 @@ sandbox_results/
 *.tmp
 
 release_publish_v*/
+graphify-out/

@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 pub use clipboard::{
     clear_clipboard_if_seq_matches, clear_clipboard_now, foreground_process_name,
-    read_clipboard_text_for_paste, read_current_clipboard, schedule_secret_auto_clear,
+    read_clipboard_text_for_paste, read_clipboard_text_for_paste_with_exclusions,
+    read_current_clipboard, read_current_clipboard_with_exclusions, schedule_secret_auto_clear,
     write_clipboard_text,
 };
 pub use focus::{current_external_foreground_hwnd, restore_focus_and_autopaste};
@@ -417,5 +418,35 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.starts_with("Local\\ClipAegis-Vault-"));
         assert_eq!(a.len(), "Local\\ClipAegis-Vault-".len() + 16);
+    }
+
+    #[test]
+    fn coalesced_auto_clear_scheduler_handles_rapid_burst_without_panic() {
+        // Arm 200 rapid sequence updates; coalesced single-worker scheduler must not spawn 200 threads.
+        for seq in 10_000u32..10_200u32 {
+            schedule_secret_auto_clear(seq, 3600);
+        }
+    }
+
+    #[test]
+    fn deterministic_fuzz_dib_and_png_decoders_reject_malformed_inputs_without_panicking() {
+        let mut seed: u64 = 0xD1B0_F00D_9876_5432;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..250 {
+            let len = (next_u64() as usize) % 256;
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                *b = (next_u64() & 0xFF) as u8;
+            }
+            let _ = clipboard::decode_dib_to_rgba(&buf);
+            let _ = clipboard::decode_png_clipboard(buf.clone());
+            let _ = clipboard::decode_utf16le_nul_terminated(&buf);
+        }
     }
 }

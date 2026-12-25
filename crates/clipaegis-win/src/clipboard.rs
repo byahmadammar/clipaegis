@@ -1,9 +1,9 @@
 use std::io::Cursor;
 use std::marker::PhantomData;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND,
@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use zeroize::Zeroize;
 
 use crate::{ClipboardSnapshot, WinError};
 
@@ -271,7 +272,9 @@ pub(crate) fn decode_utf16le_nul_terminated(bytes: &[u8]) -> String {
         }
         units.push(code_unit);
     }
-    String::from_utf16_lossy(&units)
+    let decoded = String::from_utf16_lossy(&units);
+    units.zeroize();
+    decoded
 }
 
 fn read_clipboard_unicode_text() -> Option<String> {
@@ -610,6 +613,18 @@ pub(crate) fn decode_png_clipboard(
 /// Reads the current Windows clipboard snapshot with self-write loop prevention,
 /// OS password-manager exclusion format checks, and source process attribution.
 pub fn read_current_clipboard() -> Result<ClipboardSnapshot, WinError> {
+    read_current_clipboard_with_exclusions(|_| false)
+}
+
+/// Reads the current Windows clipboard snapshot while honoring both built-in password-manager
+/// exclusions and a caller-provided custom process exclusion predicate (`extra_excluded`)
+/// strictly BEFORE reading any clipboard payload bytes.
+pub fn read_current_clipboard_with_exclusions<F>(
+    extra_excluded: F,
+) -> Result<ClipboardSnapshot, WinError>
+where
+    F: Fn(&str) -> bool,
+{
     let fmts = formats();
     let _guard = ClipboardGuard::open()?;
 
@@ -639,14 +654,14 @@ pub fn read_current_clipboard() -> Result<ClipboardSnapshot, WinError> {
         return Ok(ClipboardSnapshot::ExcludedByFormat { reason });
     }
 
-    // 3. Attribute source process and honor password-manager exclusions BEFORE payload read.
+    // 3. Attribute source process and honor built-in + custom exclusions BEFORE payload read.
     let source_app = foreground_process_name();
     if let Some(app) = source_app
         .as_deref()
-        .filter(|name| clipaegis_guard::is_excluded_process(name))
+        .filter(|name| clipaegis_guard::is_excluded_process(name) || extra_excluded(name))
     {
         return Ok(ClipboardSnapshot::ExcludedByFormat {
-            reason: format!("Excluded password manager process: {app}"),
+            reason: format!("Excluded application process: {app}"),
         });
     }
 
@@ -703,6 +718,18 @@ pub fn read_current_clipboard() -> Result<ClipboardSnapshot, WinError> {
 /// Honours OS exclusion flags and the excluded password-manager process list (returning `Ok(None)`
 /// without reading payload bytes), while intentionally ignoring `ClipAegisSelfWriteMarker`.
 pub fn read_clipboard_text_for_paste() -> Result<Option<String>, WinError> {
+    read_clipboard_text_for_paste_with_exclusions(|_| false)
+}
+
+/// Reads current clipboard UTF-16 text for on-demand Paste-Redacted (`Ctrl+Shift+R`) while
+/// honoring OS exclusion flags, built-in password-manager exclusions, and a caller-provided
+/// custom exclusion predicate (`extra_excluded`) strictly BEFORE reading payload bytes.
+pub fn read_clipboard_text_for_paste_with_exclusions<F>(
+    extra_excluded: F,
+) -> Result<Option<String>, WinError>
+where
+    F: Fn(&str) -> bool,
+{
     let fmts = formats();
     let _guard = ClipboardGuard::open()?;
 
@@ -722,7 +749,7 @@ pub fn read_clipboard_text_for_paste() -> Result<Option<String>, WinError> {
     let source_app = foreground_process_name();
     if source_app
         .as_deref()
-        .is_some_and(clipaegis_guard::is_excluded_process)
+        .is_some_and(|name| clipaegis_guard::is_excluded_process(name) || extra_excluded(name))
     {
         return Ok(None);
     }
@@ -796,12 +823,15 @@ pub fn write_clipboard_text(
         )));
     }
 
-    let wide = to_wide_null(text);
+    let mut wide = to_wide_null(text);
     let mut utf16_bytes = Vec::with_capacity(wide.len() * 2);
-    for unit in wide {
+    for &unit in &wide {
         utf16_bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    set_clipboard_bytes(u32::from(CF_UNICODETEXT), &utf16_bytes)?;
+    wide.zeroize();
+    let write_res = set_clipboard_bytes(u32::from(CF_UNICODETEXT), &utf16_bytes);
+    utf16_bytes.zeroize();
+    write_res?;
 
     if mark_self_write && fmts.self_write_marker != 0 {
         set_clipboard_bytes(fmts.self_write_marker, &1u32.to_le_bytes())?;
@@ -856,13 +886,62 @@ pub fn clear_clipboard_if_seq_matches(expected_seq: u32) -> Result<bool, WinErro
     Ok(true)
 }
 
-/// Spawns a lightweight background thread that sleeps `delay_secs` and clears the clipboard
-/// only if its sequence number still matches `expected_seq`.
-pub fn schedule_secret_auto_clear(expected_seq: u32, delay_secs: u64) {
-    let _ = thread::Builder::new()
-        .name("clipaegis-secret-autoclear".to_string())
-        .spawn(move || {
-            thread::sleep(Duration::from_secs(delay_secs));
-            let _ = clear_clipboard_if_seq_matches(expected_seq);
+struct AutoClearScheduler {
+    pending: Mutex<Option<(u32, Instant)>>,
+    cvar: Condvar,
+}
+
+fn auto_clear_scheduler() -> &'static Arc<AutoClearScheduler> {
+    static SCHEDULER: OnceLock<Arc<AutoClearScheduler>> = OnceLock::new();
+    SCHEDULER.get_or_init(|| {
+        let sched = Arc::new(AutoClearScheduler {
+            pending: Mutex::new(None),
+            cvar: Condvar::new(),
         });
+        let worker_sched = Arc::clone(&sched);
+        let _ = thread::Builder::new()
+            .name("clipaegis-secret-autoclear".to_string())
+            .spawn(move || loop {
+                let mut guard = match worker_sched.pending.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let Some((expected_seq, deadline)) = *guard else {
+                    let _guard_after_wait = match worker_sched.cvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    continue;
+                };
+                let now = Instant::now();
+                if now < deadline {
+                    let wait_for = deadline.saturating_duration_since(now);
+                    let _guard_after_wait = match worker_sched.cvar.wait_timeout(guard, wait_for) {
+                        Ok((g, _)) => g,
+                        Err(poisoned) => poisoned.into_inner().0,
+                    };
+                    continue;
+                }
+                *guard = None;
+                drop(guard);
+                let _ = clear_clipboard_if_seq_matches(expected_seq);
+            });
+        sched
+    })
+}
+
+/// Arms a single coalesced background auto-clear timer that clears the clipboard after
+/// `delay_secs` only if its sequence number still equals `expected_seq`.
+///
+/// Using a single persistent worker thread prevents thread exhaustion under rapid clipboard
+/// bursts because any newer copy invalidates previous sequence numbers anyway.
+pub fn schedule_secret_auto_clear(expected_seq: u32, delay_secs: u64) {
+    let sched = auto_clear_scheduler();
+    let deadline = Instant::now() + Duration::from_secs(delay_secs);
+    let mut guard = match sched.pending.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = Some((expected_seq, deadline));
+    sched.cvar.notify_one();
 }

@@ -5,7 +5,8 @@ use clipaegis_guard::{
     FirewallDecision,
 };
 use clipaegis_mcp::{
-    enforce_outbound_redaction, handle_jsonrpc_message, process_mcp_stream, MAX_MCP_FRAME_BYTES,
+    enforce_outbound_redaction, handle_jsonrpc_message, process_mcp_stream,
+    process_mcp_stream_synced, MAX_MCP_FRAME_BYTES,
 };
 use clipaegis_win::{
     clear_clipboard_if_seq_matches, clear_clipboard_now, probe_ocr_capabilities,
@@ -1260,4 +1261,248 @@ fn space_usernames_wsl_paths_and_url_basic_auth_credentials_scrubbed() {
         scan_secrets(benign_at).is_empty(),
         "URL with :port/@handle must not trigger URL_BASIC_AUTH_CREDENTIALS"
     );
+}
+
+#[test]
+fn adversarial_secret_firewall_bypasses_and_format_regressions() {
+    // 1. Long AWS STS session token (>300 chars) + long GCP/PyPI/Vault/Grafana tokens
+    let long_sts = "IQoJb3JpZ2luX2VjE".repeat(25);
+    let sts_input = format!("AWS_SESSION_TOKEN=\"{long_sts}\"");
+    let sts_out = enforce_outbound_redaction(&sts_input);
+    assert!(!sts_out.contains(&long_sts[100..160]));
+    assert!(scan_secrets(&sts_out).is_empty());
+
+    let long_gcp = format!("ya29.{}", "a0AfH6SMBx9K2mP7qR4tV8wZ1".repeat(12));
+    let long_pypi = format!("pypi-{}", "AgEIcHlwaS5vcmcCJGNhYmMx".repeat(11));
+    let long_vault = format!("hvb.{}", "AAAAAQK9xK2mP7qR4tV8wZ1bN".repeat(10));
+    for tok in [&long_gcp, &long_pypi, &long_vault] {
+        assert!(!scan_secrets(tok).is_empty(), "missed long token");
+        let out = enforce_outbound_redaction(tok);
+        assert!(scan_secrets(&out).is_empty() && !out.contains(&tok[tok.len() - 20..]));
+    }
+
+    // 2. PGP PRIVATE KEY BLOCK + RSA-4096 46-line PuTTY key both with `Comment: example`
+    let pgp_block = [
+        ["-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"].concat(),
+        "Comment: signing@example.org".to_string(),
+        "lQOYBGX9secretKeyMaterial0123456789ABCDEF==".to_string(),
+        ["-----END ", "PGP PRIVATE KEY BLOCK-----"].concat(),
+    ]
+    .join("\n");
+    let pgp_out = enforce_outbound_redaction(&pgp_block);
+    assert!(!pgp_out.contains("secretKeyMaterial"));
+    assert!(scan_secrets(&pgp_out).is_empty());
+
+    let mut ppk = vec![
+        "PuTTY-User-Key-File-3: ssh-rsa".to_string(),
+        "Encryption: none".to_string(),
+        "Comment: prod-example-host".to_string(),
+        "Public-Lines: 4".to_string(),
+    ];
+    for i in 0..4 {
+        ppk.push(format!("AAAAB3NzaC1yc2EAAAADAQAB{i:02}abcdef"));
+    }
+    ppk.push("Private-Lines: 30".to_string());
+    for i in 0..30 {
+        ppk.push(format!("RSA4096PRIVATELINE{i:02}SECRETBYTESABCDEF0123456789"));
+    }
+    ppk.push("Private-MAC: deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567".to_string());
+    let ppk_str = ppk.join("\n");
+    let ppk_out = enforce_outbound_redaction(&ppk_str);
+    assert!(!ppk_out.contains("RSA4096PRIVATELINE29"));
+    assert!(!ppk_out.contains("deadbeef0123456789"));
+
+    // 3. 5-segment JWE + JSON-quoted credentials + Azure email-username DB URI + Discord v10
+    let jwe = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..Z0hJSkxNTk9Q.U2VjcmV0UGF5bG9hZENpcGhlcnRleHQ.VGFnMTIzNDU2Nzg5MA";
+    let azure_db = ["POSTGRES://admin@srv:", "P@ss99Prod!", "@srv.postgres.database.azure.com:5432/db"].concat();
+    let json_obj = format!(
+        "{{\"Authorization\":\"Bearer {}\",\"MISTRAL_API_KEY\":\"{}\",\"jwe\":\"{jwe}\",\"db\":\"{azure_db}\"}}",
+        "opaqueJsonToken_1234567890abcdef",
+        "ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2"
+    );
+    let json_out = enforce_outbound_redaction(&json_obj);
+    for leaked in [
+        "opaqueJsonToken_1234567890abcdef",
+        "ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2",
+        "U2VjcmV0UGF5bG9hZENpcGhlcnRleHQ",
+        "P@ss99Prod!",
+    ] {
+        assert!(!json_out.contains(leaked), "leaked '{leaked}' in {json_out}");
+    }
+    assert!(scan_secrets(&json_out).is_empty());
+
+    // 4. Stealth Unicode (U+00AD Soft Hyphen, U+061C ALM, U+2060 Word Joiner) + UPPERCASE BIP-39 + 4-backslash / SMB paths
+    let stealth_secret = ["sk", "-proj-\u{00AD}A9xK2m\u{061C}P7qR4t\u{2060}V8wZ1bN5cM3jH6gF0dS2L8pQ"].concat();
+    assert!(!scan_secrets(&stealth_secret).is_empty());
+    assert!(scan_secrets(&enforce_outbound_redaction(&stealth_secret)).is_empty());
+
+    let upper_bip39 = "ABANDON ABILITY ABLE ABOUT ABOVE ABSENT ABSORB ABSTRACT ABSURD ABUSE ACCESS ACCIDENT";
+    assert!(!scan_secrets(upper_bip39).is_empty());
+    assert!(scan_secrets(&enforce_outbound_redaction(upper_bip39)).is_empty());
+
+    let quad_and_smb = r#"{"p":"C:\\\\Users\\\\John Smith\\\\.env","unc":"\\\\SRV01\\C$\\Users\\Jane Doe\\Desktop\\a.txt"}"#;
+    let path_out = enforce_outbound_redaction(quad_and_smb);
+    for name in ["John", "Smith", "Jane", "Doe"] {
+        assert!(!path_out.contains(name), "username '{name}' leaked: {path_out}");
+    }
+}
+
+#[test]
+fn mcp_synced_post_wipe_zero_resurrection_and_framing_hardening() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Read-only synced MCP on empty dir creates 0 files on disk.
+    let list_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "list_recent_clips", "arguments": {} }
+    })
+    .to_string();
+    let mut out1 = Vec::new();
+    process_mcp_stream_synced(
+        dir.path(),
+        Cursor::new(format!("{list_req}\n").into_bytes()),
+        &mut out1,
+    )
+    .expect("empty synced MCP");
+    assert!(!dir.path().join("master.key.dpapi").exists());
+    assert!(!dir.path().join("vault.aegis").exists());
+
+    // 2. Write a clip, verify synced MCP sees it, then Panic Wipe and prove 0 clips returned.
+    let mut writer = Vault::open(dir.path()).expect("open DPAPI vault");
+    writer
+        .insert_text(
+            "Confidential design doc before panic wipe".to_string(),
+            ClipKind::Text,
+            "Code.exe".to_string(),
+            vec![],
+            true,
+        )
+        .expect("insert");
+
+    let mut out2 = Vec::new();
+    process_mcp_stream_synced(
+        dir.path(),
+        Cursor::new(format!("{list_req}\n").into_bytes()),
+        &mut out2,
+    )
+    .expect("populated synced MCP");
+    let out2_str = String::from_utf8(out2).expect("utf8");
+    assert!(out2_str.contains("Confidential design doc before panic wipe"));
+
+    writer.panic_wipe().expect("panic wipe");
+
+    let mut out3 = Vec::new();
+    process_mcp_stream_synced(
+        dir.path(),
+        Cursor::new(format!("{list_req}\n").into_bytes()),
+        &mut out3,
+    )
+    .expect("post-wipe synced MCP");
+    let out3_str = String::from_utf8(out3).expect("utf8");
+    assert!(!out3_str.contains("Confidential design doc"));
+    let parsed3: Value = serde_json::from_str(out3_str.trim()).expect("json");
+    let tool_json: Value =
+        serde_json::from_str(parsed3["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("tool json");
+    assert_eq!(tool_json["count"], 0);
+
+    // 3. Re-insert, tamper 1 bit in vault.aegis, verify fail-closed JSON-RPC -32603 error.
+    writer
+        .insert_text(
+            "Clip prior to tamper".to_string(),
+            ClipKind::Text,
+            "Code.exe".to_string(),
+            vec![],
+            true,
+        )
+        .expect("insert before tamper");
+    let vault_path = dir.path().join("vault.aegis");
+    let mut blob = fs::read(&vault_path).expect("read vault");
+    let last = blob.len() - 1;
+    blob[last] ^= 0x01;
+    fs::write(&vault_path, &blob).expect("write tampered");
+
+    // process_mcp_stream_synced must fail closed cleanly on initial tampered vault open
+    let mut out4 = Vec::new();
+    let res4 = process_mcp_stream_synced(
+        dir.path(),
+        Cursor::new(format!("{list_req}\n").into_bytes()),
+        &mut out4,
+    );
+    assert!(res4.is_err(), "tampered vault must fail closed");
+    assert!(out4.is_empty());
+
+    // 4. Reject duplicate Content-Length smuggling & unauthorized `raw: true` tool parameter.
+    let raw_dir = tempfile::tempdir().expect("raw tempdir");
+    let mut raw_vault = Vault::open_with_raw_key(raw_dir.path(), [0x55; 32]).expect("raw vault");
+    let dup_cl = b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+    let mut dup_out = Vec::new();
+    assert!(process_mcp_stream(&mut raw_vault, Cursor::new(dup_cl), &mut dup_out).is_err());
+
+    let raw_param_req = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": "list_recent_clips", "arguments": { "limit": 5, "raw": true } }
+    })
+    .to_string();
+    let raw_resp = handle_jsonrpc_message(&mut raw_vault, &raw_param_req).expect("response");
+    let raw_val: Value = serde_json::from_str(&raw_resp).expect("json");
+    assert_eq!(raw_val["result"]["isError"], true);
+}
+
+#[test]
+fn deterministic_fuzz_mcp_and_redaction_boundaries_never_panic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut vault = Vault::open_with_raw_key(dir.path(), [0x88; 32]).expect("vault");
+
+    let mut seed: u64 = 0xCAFE_BABE_DEAD_BEEF;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let payloads = [
+        "",
+        "{}",
+        "[]",
+        "{\"jsonrpc\":\"2.0\",\"id\":4532015112830366,\"method\":\"ping\"}",
+        "Content-Length: 0\r\n\r\n",
+        "Content-Length: -1\r\n\r\n",
+        "Content-Length: 999999999999999999\r\n\r\n",
+        "Content-Length: 2\r\nBadHeader\r\n\r\n{}",
+        "Content-Length: 5\r\n\r\n{",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"sk-proj-A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ\",\"method\":\"unknown\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"sanitize_text_for_ai\",\"arguments\":{\"text\":\"C:\\\\Users\\\\John Smith\\\\key sk-proj-A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_clips\",\"arguments\":{\"query\":\"اعدادات الامان\",\"extra\":1}}}",
+    ];
+
+    for p in payloads {
+        let mut out = Vec::new();
+        let _ = process_mcp_stream(&mut vault, Cursor::new(p.as_bytes().to_vec()), &mut out);
+        if let Ok(s) = String::from_utf8(out) {
+            assert!(
+                scan_secrets(&s).is_empty(),
+                "fuzz MCP response leaked secret: {s}"
+            );
+            assert!(!s.contains("John Smith"));
+        }
+    }
+
+    // Random corrupted vault blobs must always return Err without panicking.
+    let fuzz_dir = tempfile::tempdir().expect("fuzz vault dir");
+    let vpath = fuzz_dir.path().join("vault.aegis");
+    for _ in 0..100 {
+        let len = (next_u64() as usize) % 256;
+        let mut blob = vec![0u8; len];
+        for b in &mut blob {
+            *b = (next_u64() & 0xFF) as u8;
+        }
+        fs::write(&vpath, &blob).expect("write fuzz blob");
+        assert!(Vault::open_with_raw_key(fuzz_dir.path(), [0x88; 32]).is_err());
+    }
 }

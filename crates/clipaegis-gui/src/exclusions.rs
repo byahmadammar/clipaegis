@@ -1,6 +1,8 @@
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use clipaegis_guard::EXCLUDED_PROCESS_NAMES;
 use serde::{Deserialize, Serialize};
@@ -10,6 +12,9 @@ pub const EXCLUSIONS_FILENAME: &str = "excluded_processes.json";
 
 const EXCLUSIONS_FILE_VERSION: u8 = 1;
 const MAX_PROCESS_NAME_LEN: usize = 120;
+const MAX_EXCLUSIONS_FILE_BYTES: u64 = 256 * 1024;
+const ERROR_ACCESS_DENIED_RAW: i32 = 5;
+const ERROR_SHARING_VIOLATION_RAW: i32 = 32;
 
 /// Validation error returned when adding or normalizing an excluded process name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,9 +136,24 @@ impl ExclusionList {
     /// Loads `<data_dir>/excluded_processes.json` if present; otherwise returns built-in defaults.
     pub fn load_from_dir(data_dir: &Path) -> Self {
         let path = Self::file_path(data_dir);
-        let Ok(raw) = fs::read(&path) else {
+        let Ok(file) = File::open(&path) else {
             return Self::default_list();
         };
+        if file
+            .metadata()
+            .is_ok_and(|m| m.len() > MAX_EXCLUSIONS_FILE_BYTES)
+        {
+            return Self::default_list();
+        }
+        let mut raw = Vec::new();
+        if file
+            .take(MAX_EXCLUSIONS_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut raw)
+            .is_err()
+            || (raw.len() as u64) > MAX_EXCLUSIONS_FILE_BYTES
+        {
+            return Self::default_list();
+        }
         let Ok(parsed) = serde_json::from_slice::<ExcludedProcessesFile>(&raw) else {
             return Self::default_list();
         };
@@ -148,7 +168,8 @@ impl ExclusionList {
         Self { processes: deduped }
     }
 
-    /// Atomically persists the list to `<data_dir>/excluded_processes.json`.
+    /// Atomically persists the list to `<data_dir>/excluded_processes.json` with
+    /// retryable Windows sharing-violation handling.
     pub fn save_to_dir(&self, data_dir: &Path) -> Result<(), String> {
         fs::create_dir_all(data_dir)
             .map_err(|e| format!("Failed to create exclusions directory: {e}"))?;
@@ -161,10 +182,10 @@ impl ExclusionList {
             .map_err(|e| format!("Failed to serialize excluded processes: {e}"))?;
 
         let target = Self::file_path(data_dir);
-        let tmp = data_dir.join(format!("{EXCLUSIONS_FILENAME}.tmp"));
+        let tmp = data_dir.join(format!("{EXCLUSIONS_FILENAME}.{}.tmp", std::process::id()));
 
         {
-            let mut file = fs::File::create(&tmp)
+            let mut file = File::create(&tmp)
                 .map_err(|e| format!("Failed to stage excluded processes file: {e}"))?;
             file.write_all(&bytes)
                 .map_err(|e| format!("Failed to write excluded processes file: {e}"))?;
@@ -172,10 +193,33 @@ impl ExclusionList {
                 .map_err(|e| format!("Failed to flush excluded processes file: {e}"))?;
         }
 
-        fs::rename(&tmp, &target).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("Failed to replace excluded processes file: {e}")
-        })
+        let mut last_err = None;
+        for attempt in 0..6u32 {
+            match fs::rename(&tmp, &target) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let retryable = e.kind() == ErrorKind::PermissionDenied
+                        || matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_ACCESS_DENIED_RAW | ERROR_SHARING_VIOLATION_RAW)
+                        );
+                    last_err = Some(e);
+                    if retryable && attempt < 5 {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let _ = fs::remove_file(&tmp);
+        Err(format!(
+            "Failed to replace excluded processes file: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".to_owned())
+        ))
     }
 
     /// Path to `<data_dir>/excluded_processes.json`.
