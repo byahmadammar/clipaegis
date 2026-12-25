@@ -993,15 +993,11 @@ mod tests {
             "TRACKING_PARAM_NAMES must stay strictly sorted for binary_search"
         );
         assert!(
-            bip39::PROSE_GRAMMAR_WORDS
-                .windows(2)
-                .all(|w| w[0] < w[1]),
+            bip39::PROSE_GRAMMAR_WORDS.windows(2).all(|w| w[0] < w[1]),
             "PROSE_GRAMMAR_WORDS must stay strictly sorted for binary_search"
         );
         assert!(
-            bip39::CONTEXT_PREFIX_WORDS
-                .windows(2)
-                .all(|w| w[0] < w[1]),
+            bip39::CONTEXT_PREFIX_WORDS.windows(2).all(|w| w[0] < w[1]),
             "CONTEXT_PREFIX_WORDS must stay strictly sorted for binary_search"
         );
         assert!(
@@ -1037,13 +1033,17 @@ mod tests {
             assert!(!hits.is_empty(), "long {name} token bypassed firewall");
             let redacted = sanitize_and_redact(&sample);
             assert!(
-                scan_secrets(&redacted).is_empty() && !redacted.contains(&sample[sample.len() - 16..]),
+                scan_secrets(&redacted).is_empty()
+                    && !redacted.contains(&sample[sample.len() - 16..]),
                 "long {name} token leaked tail: {redacted}"
             );
         }
 
         // 3. Trailing hyphen on base64url tokens (glpat, sk-proj, JWT, Discord bot)
-        let trailing_dash_glpat = format!("token {} end", join_parts(&["glpat-", "1234567890123456789-"]));
+        let trailing_dash_glpat = format!(
+            "token {} end",
+            join_parts(&["glpat-", "1234567890123456789-"])
+        );
         assert_eq!(scan_secrets(&trailing_dash_glpat).len(), 1);
         let trailing_dash_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzQyIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5-";
         let jwt_hits = scan_secrets(trailing_dash_jwt);
@@ -1079,17 +1079,30 @@ mod tests {
             "Public-Lines: 6".to_string(),
         ];
         for i in 0..6 {
-            ppk_lines.push(format!("AAAAB3NzaC1yc2EAAAADAQABAAACAQC{i:02}abcdef0123456789"));
+            ppk_lines.push(format!(
+                "AAAAB3NzaC1yc2EAAAADAQABAAACAQC{i:02}abcdef0123456789"
+            ));
         }
         ppk_lines.push("Private-Lines: 32".to_string());
         for i in 0..32 {
-            ppk_lines.push(format!("PRIVATEKEYLINE{i:02}ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
+            ppk_lines.push(format!(
+                "PRIVATEKEYLINE{i:02}ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            ));
         }
-        ppk_lines.push("Private-MAC: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string());
+        ppk_lines.push(
+            "Private-MAC: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+        );
         let ppk = ppk_lines.join("\n");
         let ppk_redacted = sanitize_and_redact(&ppk);
-        assert!(!ppk_redacted.contains("PRIVATEKEYLINE31"), "PuTTY bottom half leaked: {ppk_redacted}");
-        assert!(!ppk_redacted.contains("Private-MAC"), "PuTTY MAC leaked: {ppk_redacted}");
+        assert!(
+            !ppk_redacted.contains("PRIVATEKEYLINE31"),
+            "PuTTY bottom half leaked: {ppk_redacted}"
+        );
+        assert!(
+            !ppk_redacted.contains("Private-MAC"),
+            "PuTTY MAC leaked: {ppk_redacted}"
+        );
 
         // 7. JSON-quoted contextual API keys & Authorization headers
         let json_creds = join_parts(&[
@@ -1140,7 +1153,9 @@ mod tests {
     fn closes_stealth_unicode_bip39_and_path_scrubbing_bypasses() {
         // Soft hyphen (U+00AD), Arabic Letter Mark (U+061C), Word Joiner (U+2060), Variation Selector (U+FE0F)
         let key_body = "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ";
-        for stealth in ['\u{00AD}', '\u{034F}', '\u{061C}', '\u{2060}', '\u{2061}', '\u{FE0F}'] {
+        for stealth in [
+            '\u{00AD}', '\u{034F}', '\u{061C}', '\u{2060}', '\u{2061}', '\u{FE0F}',
+        ] {
             let smuggled = format!("sk-proj-{stealth}{key_body}");
             let hits = scan_secrets(&smuggled);
             assert!(
@@ -1157,8 +1172,10 @@ mod tests {
         }
 
         // BIP-39 UPPERCASE, Title-Case, wallet prefix, odd-token numbered inline, 3x4 numbered grid
-        let upper_seed = "ABANDON ABILITY ABLE ABOUT ABOVE ABSENT ABSORB ABSTRACT ABSURD ABUSE ACCESS ACCIDENT";
-        let title_seed = "Abandon Ability Able About Above Absent Absorb Abstract Absurd Abuse Access Accident";
+        let upper_seed =
+            "ABANDON ABILITY ABLE ABOUT ABOVE ABSENT ABSORB ABSTRACT ABSURD ABUSE ACCESS ACCIDENT";
+        let title_seed =
+            "Abandon Ability Able About Above Absent Absorb Abstract Absurd Abuse Access Accident";
         let wallet_prefix = "wallet abandon ability able about above absent absorb abstract absurd abuse access accident";
         let odd_numbered = "seed 1. abandon 2. ability 3. able 4. about 5. above 6. absent 7. absorb 8. abstract 9. absurd 10. abuse 11. access 12. accident";
         let grid_numbered = [
@@ -1192,10 +1209,208 @@ mod tests {
             r#"url=HTTPS://Example.com/docs?utm_source=x&gbraid=abc&id=9#top"#
         );
         let scrubbed = sanitize_and_redact(tricky_paths);
-        for leaked in ["John", "Smith", "Jane", "Doe", "alice", "Alex", "Admin", "utm_source", "gbraid"] {
-            assert!(!scrubbed.contains(leaked), "leaked '{leaked}' in: {scrubbed}");
+        for leaked in [
+            "John",
+            "Smith",
+            "Jane",
+            "Doe",
+            "alice",
+            "Alex",
+            "Admin",
+            "utm_source",
+            "gbraid",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "leaked '{leaked}' in: {scrubbed}"
+            );
         }
         assert!(scrubbed.contains("HTTPS://Example.com/docs?id=9#top"));
+    }
+
+    #[test]
+    fn stage2_audit_closes_escaped_json_db_uri_bip39_card_otp_and_unc_bypasses() {
+        // 1. JSON-escaped contextual secrets & escaped forward slash in AWS secret key
+        let escaped_json = join_parts(&[
+            r#"{\"MISTRAL_API_KEY\": \""#,
+            "ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2",
+            r#"\", \"AWS_SECRET_ACCESS_KEY\": \""#,
+            r"wJalrXUtnFEMI\/K7MDENG\/bPxRfiCYz9KmN2pQ4R",
+            r#"\", \"Authorization\": \"Bearer "#,
+            "opaqueEscapedBearerToken_9876543210",
+            r#"\", \"CLOUDFLARE_API_TOKEN\": \""#,
+            "Cf9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ",
+            r#"\"}"#,
+        ]);
+        let esc_hits = scan_secrets(&escaped_json);
+        let esc_ids: BTreeSet<&str> = esc_hits.iter().map(|m| m.rule_id.as_str()).collect();
+        assert!(
+            esc_ids.contains("MISTRAL_API_KEY"),
+            "missed escaped MISTRAL: {esc_hits:?}"
+        );
+        assert!(
+            esc_ids.contains("AWS_SECRET_ACCESS_KEY"),
+            "missed escaped AWS: {esc_hits:?}"
+        );
+        assert!(
+            esc_ids.contains("AUTH_BEARER_BASIC_HEADER"),
+            "missed escaped Bearer: {esc_hits:?}"
+        );
+        assert!(
+            esc_ids.contains("CLOUDFLARE_API_TOKEN"),
+            "missed escaped Cloudflare: {esc_hits:?}"
+        );
+        let esc_redacted = sanitize_and_redact(&escaped_json);
+        for leaked in [
+            "ms7X9kP2mQ4rT8vW1zB5nC3jH6gF0dS2",
+            "bPxRfiCYz9KmN2pQ4R",
+            "opaqueEscapedBearerToken_9876543210",
+            "Cf9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ",
+        ] {
+            assert!(
+                !esc_redacted.contains(leaked),
+                "leaked '{leaked}': {esc_redacted}"
+            );
+        }
+        assert!(scan_secrets(&esc_redacted).is_empty());
+
+        // 2. SQLAlchemy +driver DB URIs, `$`-prefixed real password vs `$DB_PASS` template,
+        //    IPv6 authority, comma-separated URIs, and basic-auth URL with query API key
+        let sqlalchemy = join_parts(&[
+            "postgresql+asyncpg://admin:",
+            "$uperS3cr3t!",
+            "@[::1]:5432/prod,mysql+pymysql://svc:",
+            "Pr0dPass88!",
+            "@db2.internal:3306/app",
+        ]);
+        let sa_redacted = sanitize_and_redact(&sqlalchemy);
+        assert_eq!(
+            sa_redacted,
+            "postgresql+asyncpg://admin:[REDACTED:DB_URI_PASSWORD]@[::1]:5432/prod,mysql+pymysql://svc:[REDACTED:DB_URI_PASSWORD]@db2.internal:3306/app"
+        );
+        assert!(scan_secrets("postgres://admin:$DB_PASS@db.internal:5432/app").is_empty());
+
+        let url_with_query_key = join_parts(&[
+            "https://deploy:",
+            "Hunt3r2Prod!",
+            "@api.internal/v1?api_key=AIza",
+            "SyD9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L",
+        ]);
+        let combo_hits = scan_secrets(&url_with_query_key);
+        assert!(
+            combo_hits.iter().any(|m| m.rule_id == "URL_BASIC_AUTH_CREDENTIALS")
+                && combo_hits.iter().any(|m| m.rule_id == "GOOGLE_GEMINI_API_KEY"),
+            "both URL basic auth and query API key must be reported without swallowing: {combo_hits:?}"
+        );
+        assert!(scan_secrets(&sanitize_and_redact(&url_with_query_key)).is_empty());
+
+        // 3. Modern `O`-prefixed Discord bot token, Azure SAS with `example` in non-sig param,
+        //    truncated encrypted PEM, JSON-escaped PuTTY `.ppk`, short-ct 5-segment JWE
+        let discord_o = join_parts(&[
+            "ODk1MjM0NTY3ODkwMTIzNDU2",
+            ".G1a2B3.",
+            "c4D5e6F7g8H9i0J1k2L3m4N5o6P7q8R9s0",
+        ]);
+        assert!(scan_secrets(&discord_o)
+            .iter()
+            .any(|m| m.rule_id == "DISCORD_BOT_TOKEN"));
+
+        let sas_with_example_param = join_parts(&[
+            "sv=2024-11-04&rsct=example&sp=r&sig=",
+            "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789%2B%3D",
+        ]);
+        assert!(scan_secrets(&sas_with_example_param)
+            .iter()
+            .any(|m| m.rule_id == "AZURE_SAS_TOKEN"));
+
+        let trunc_enc_pem = join_parts(&[
+            "-----BEGIN RSA ",
+            "PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIEpAIBAAKCAQEAtailSecretMaterial99",
+        ]);
+        let pem_redacted = sanitize_and_redact(&trunc_enc_pem);
+        assert!(
+            !pem_redacted.contains("tailSecretMaterial99"),
+            "truncated encrypted PEM leaked: {pem_redacted}"
+        );
+
+        let json_ppk = r#"PuTTY-User-Key-File-3: ssh-rsa\nEncryption: none\nPrivate-Lines: 2\nSECRETKEYDATA0123456789\nPrivate-MAC: deadbeef0123456789abcdef"#;
+        let json_ppk_redacted = sanitize_and_redact(json_ppk);
+        assert!(
+            !json_ppk_redacted.contains("SECRETKEYDATA0123456789"),
+            "JSON-escaped PuTTY key leaked: {json_ppk_redacted}"
+        );
+
+        let short_jwe =
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..Z0hJSkxNTk9Q.b2s.VGFnMTIzNDU2Nzg5MA";
+        assert!(scan_secrets(short_jwe)
+            .iter()
+            .any(|m| m.rule_id == "JWT_TOKEN"));
+
+        // 4. NBSP / Arabic-Indic credit cards & Arabic SMS OTP phrasing
+        let nbsp_card = "4532\u{00A0}0151\u{00A0}1283\u{00A0}0366";
+        assert!(scan_secrets(nbsp_card)
+            .iter()
+            .any(|m| m.rule_id == "CREDIT_CARD_LUHN"));
+        let ar_card = "٤٥٣٢-٠١٥١-١٢٨٣-٠٣٦٦";
+        assert!(scan_secrets(ar_card)
+            .iter()
+            .any(|m| m.rule_id == "CREDIT_CARD_LUHN"));
+        assert!(scan_secrets(&sanitize_and_redact(ar_card)).is_empty());
+
+        let ar_sms_otp = "رمز التحقق الخاص بك هو 839201 للدخول";
+        let ar_sms_hits = scan_secrets(ar_sms_otp);
+        assert_eq!(ar_sms_hits.len(), 1);
+        assert_eq!(ar_sms_hits[0].rule_id, "OTP_6DIGIT");
+        assert_eq!(
+            &ar_sms_otp[ar_sms_hits[0].byte_range.0..ar_sms_hits[0].byte_range.1],
+            "839201"
+        );
+        let ar_indic_otp = "كود التفعيل الخاص بك: ٤٨٢٩١٠";
+        assert!(scan_secrets(ar_indic_otp)
+            .iter()
+            .any(|m| m.rule_id == "OTP_6DIGIT"));
+
+        // 5. BIP-39 inline `1)`, `1:`, `1.word`, comma-separated, JSON array, and multi-line trailing comma
+        let bip39_variants = [
+            "1) abandon 2) ability 3) able 4) about 5) above 6) absent 7) absorb 8) abstract 9) absurd 10) abuse 11) access 12) accident",
+            "1: abandon 2: ability 3: able 4: about 5: above 6: absent 7: absorb 8: abstract 9: absurd 10: abuse 11: access 12: accident",
+            "1.abandon 2.ability 3.able 4.about 5.above 6.absent 7.absorb 8.abstract 9.absurd 10.abuse 11.access 12.accident",
+            "abandon, ability, able, about, above, absent, absorb, abstract, absurd, abuse, access, accident",
+            r#"["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse", "access", "accident"]"#,
+            "1. abandon,\n2. ability,\n3. able,\n4. about,\n5. above,\n6. absent,\n7. absorb,\n8. abstract,\n9. absurd,\n10. abuse,\n11. access,\n12. accident",
+        ];
+        for sample in bip39_variants {
+            assert!(
+                scan_secrets(sample)
+                    .iter()
+                    .any(|m| m.rule_id == "BIP39_SEED_PHRASE"),
+                "BIP-39 variant bypassed firewall: {sample}"
+            );
+            assert!(scan_secrets(&sanitize_and_redact(sample)).is_empty());
+        }
+
+        // 6. Extended UNC (`\\?\UNC\`), device (`\\.\`), quad-SMB, mixed slash, `file://localhost/`, and BiDi URLs
+        let paths = concat!(
+            r"ext_unc=\\?\UNC\SRV01\C$\Users\Jane Doe\Desktop\a.txt | ",
+            r"dev=\\.\C:\Users\alice\file.txt | ",
+            r#"quad_smb="\\\\\\\\SRV01\\\\C$\\\\Users\\\\Bob Ray\\\\k.env" | "#,
+            r"mixed=C:/Users/John Smith\Desktop\plan.md | ",
+            "file_lh=file://localhost/Users/charlie/doc.pdf"
+        );
+        let scrubbed_paths = sanitize_and_redact(paths);
+        for leaked in [
+            "Jane", "Doe", "alice", "Bob", "Ray", "John", "Smith", "charlie",
+        ] {
+            assert!(
+                !scrubbed_paths.contains(leaked),
+                "username '{leaked}' leaked in: {scrubbed_paths}"
+            );
+        }
+
+        let bidi_url = "https://evil.example/\u{202E}txt.exe?utm_source=x&id=1";
+        let cleaned_bidi = clean_tracking_urls(bidi_url);
+        assert!(!cleaned_bidi.contains('\u{202E}'));
+        assert_eq!(cleaned_bidi, "https://evil.example/txt.exe?id=1");
     }
 
     #[test]
@@ -1285,7 +1500,8 @@ mod tests {
             "Log from C:\\Users\\John Smith\\app\\.env: key=sk",
             "-proj-A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ and https://docs.example.com/guide?utm_source=x&id=42",
         ]);
-        let large_benign = "Normal developer log line without secrets or profile paths. ".repeat(1024);
+        let large_benign =
+            "Normal developer log line without secrets or profile paths. ".repeat(1024);
 
         // Warmup OnceLock regexes
         let _ = scan_secrets(&mixed_secret);
