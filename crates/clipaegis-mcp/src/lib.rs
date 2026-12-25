@@ -1,8 +1,11 @@
 use clipaegis_crypto::{ClipEntry, ClipKind, Vault};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 /// Hard 16 MiB maximum frame size enforced strictly BEFORE body allocation.
 pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -20,6 +23,139 @@ const ERR_PARSE_ERROR: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
+const ERR_INTERNAL_ERROR: i64 = -32603;
+
+const MAX_SYNC_HASH_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileDigestStamp {
+    exists: bool,
+    len: u64,
+    sha256: [u8; 32],
+}
+
+impl FileDigestStamp {
+    fn probe(path: &Path) -> Result<Self, String> {
+        match File::open(path) {
+            Ok(mut file) => {
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                if len > MAX_SYNC_HASH_BYTES {
+                    return Err(format!(
+                        "Vault file exceeds maximum allowed sync size ({MAX_SYNC_HASH_BYTES} bytes)"
+                    ));
+                }
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                let mut total = 0u64;
+                loop {
+                    let n = file.read(&mut buf).map_err(|e| {
+                        enforce_outbound_redaction(&format!("Failed reading vault file: {e}"))
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(n as u64);
+                    if total > MAX_SYNC_HASH_BYTES {
+                        return Err(format!(
+                            "Vault file exceeds maximum allowed sync size ({MAX_SYNC_HASH_BYTES} bytes)"
+                        ));
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                Ok(Self {
+                    exists: true,
+                    len: total,
+                    sha256: hasher.finalize().into(),
+                })
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
+                exists: false,
+                len: 0,
+                sha256: [0u8; 32],
+            }),
+            Err(e) => Err(enforce_outbound_redaction(&format!(
+                "Failed probing vault file: {e}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VaultDiskStamp {
+    vault: FileDigestStamp,
+    key: FileDigestStamp,
+    config: FileDigestStamp,
+}
+
+impl VaultDiskStamp {
+    fn probe(data_dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            vault: FileDigestStamp::probe(&data_dir.join("vault.aegis"))?,
+            key: FileDigestStamp::probe(&data_dir.join("master.key.dpapi"))?,
+            config: FileDigestStamp::probe(&data_dir.join("config.json"))?,
+        })
+    }
+}
+
+fn sync_vault_from_disk(
+    data_dir: &Path,
+    vault: &mut Vault,
+    last_stamp: &mut Option<VaultDiskStamp>,
+) -> Result<(), String> {
+    let stamp = match VaultDiskStamp::probe(data_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            vault.clear_entries_in_memory();
+            *last_stamp = None;
+            return Err(err);
+        }
+    };
+
+    if last_stamp.as_ref() == Some(&stamp) {
+        return Ok(());
+    }
+
+    match Vault::open_readonly(data_dir) {
+        Ok(fresh) => {
+            *vault = fresh;
+            *last_stamp = Some(stamp);
+            Ok(())
+        }
+        Err(err) => {
+            // Fail closed: immediately zeroize any stale in-memory clips so a wiped,
+            // rotated, or tampered vault can never keep serving stale entries from RAM.
+            vault.clear_entries_in_memory();
+            *last_stamp = None;
+            Err(enforce_outbound_redaction(&format!(
+                "Vault synchronization failed: {err}"
+            )))
+        }
+    }
+}
+
+fn request_reads_vault(raw_json: &str) -> bool {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw_json.trim()) else {
+        return false;
+    };
+    if obj.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return false;
+    }
+    matches!(
+        obj.get("params")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str),
+        Some("list_recent_clips" | "search_clips" | "get_clip_redacted" | "vault_security_status")
+    )
+}
+
+fn extract_sanitized_request_id(raw_json: &str) -> Value {
+    serde_json::from_str::<Value>(raw_json.trim())
+        .ok()
+        .and_then(|v| v.as_object().and_then(|o| o.get("id").cloned()))
+        .and_then(|id| sanitize_jsonrpc_id(Some(id)))
+        .unwrap_or(Value::Null)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportFraming {
@@ -29,24 +165,44 @@ pub enum TransportFraming {
 
 /// Runs the mandatory-redacted ClipAegis MCP server over `stdin` / `stdout`.
 ///
-/// Opens (or initializes) the encrypted vault at `data_dir` and serves requests
-/// using auto-detected `Content-Length` or newline-delimited JSON-RPC 2.0 framing.
-/// If `vault.aegis` exists on disk, refreshes state before tool calls so clips
-/// captured concurrently by the desktop GUI are immediately visible.
+/// Opens the encrypted vault in read-only mode (0 disk writes when empty) and
+/// serves requests using auto-detected `Content-Length` or newline-delimited
+/// JSON-RPC 2.0 framing, synchronizing disk state (including Panic Wipe erasure
+/// and tamper detection) before vault-reading tool calls.
 pub fn run_stdio_server(data_dir: &Path) -> Result<(), String> {
-    let mut vault = Vault::open(data_dir)
-        .map_err(|e| enforce_outbound_redaction(&format!("Failed to open ClipAegis vault: {e}")))?;
-
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
-    let vault_file = data_dir.join("vault.aegis");
+    process_mcp_stream_synced(data_dir, stdin.lock(), stdout.lock())
+}
+
+/// Processes a stream of MCP JSON-RPC 2.0 messages backed by `data_dir` in read-only
+/// mode, verifying on-disk `vault.aegis` / `master.key.dpapi` / `config.json` continuity
+/// before every vault-reading tool call.
+///
+/// If `vault.aegis` is removed (e.g. after Panic Wipe), in-memory entries are immediately
+/// zeroized so wiped clips can never be served from RAM. If `vault.aegis` or
+/// `master.key.dpapi` is tampered or unreadable, in-memory entries are zeroized and the
+/// tool call fails closed with a redacted JSON-RPC `-32603` error.
+pub fn process_mcp_stream_synced<R: BufRead, W: Write>(
+    data_dir: &Path,
+    mut reader: R,
+    mut writer: W,
+) -> Result<(), String> {
+    let mut vault = Vault::open_readonly(data_dir)
+        .map_err(|e| enforce_outbound_redaction(&format!("Failed to open ClipAegis vault: {e}")))?;
+    let mut last_stamp = VaultDiskStamp::probe(data_dir).ok();
 
     while let Some((framing, payload)) = read_next_frame(&mut reader)? {
-        if vault_file.exists() {
-            if let Ok(fresh) = Vault::open(data_dir) {
-                vault = fresh;
+        if request_reads_vault(&payload) {
+            if let Err(sync_err) = sync_vault_from_disk(data_dir, &mut vault, &mut last_stamp) {
+                let req_id = extract_sanitized_request_id(&payload);
+                let err_env = finalize_outbound_envelope(jsonrpc_error(
+                    req_id,
+                    ERR_INTERNAL_ERROR,
+                    &sync_err,
+                ));
+                write_frame(&mut writer, framing, &err_env)?;
+                continue;
             }
         }
         if let Some(response) = handle_jsonrpc_message(&mut vault, &payload) {
@@ -240,35 +396,80 @@ pub fn enforce_outbound_redaction(input: &str) -> String {
     outbound
 }
 
+fn is_system_profile_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("[USER]")
+        || name.eq_ignore_ascii_case("Public")
+        || name.eq_ignore_ascii_case("Default")
+        || name.eq_ignore_ascii_case("Default User")
+        || name.eq_ignore_ascii_case("All Users")
+        || name.eq_ignore_ascii_case("Shared")
+}
+
 fn scrub_json_escaped_user_paths(input: &str) -> String {
-    // Handles double-escaped Windows paths such as `C:\\Users\\John Smith\\...` inside serialized JSON.
+    // Handles double-escaped (`C:\\Users\\John Smith\\...`) and quadruple-escaped
+    // (`C:\\\\Users\\\\John Smith\\\\...`) Windows paths inside serialized JSON,
+    // including `"`-terminated JSON string paths without trailing slashes.
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
 
     while i < bytes.len() {
-        if i + 11 <= bytes.len()
+        let matched_sep: Option<&str> = if i + 15 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && &bytes[i + 1..i + 6] == b":\\\\\\\\"
+            && bytes[i + 6..i + 11].eq_ignore_ascii_case(b"users")
+            && &bytes[i + 11..i + 15] == b"\\\\\\\\"
+        {
+            Some("\\\\\\\\")
+        } else if i + 11 <= bytes.len()
             && bytes[i].is_ascii_alphabetic()
             && &bytes[i + 1..i + 4] == b":\\\\"
             && bytes[i + 4..i + 9].eq_ignore_ascii_case(b"users")
             && &bytes[i + 9..i + 11] == b"\\\\"
         {
+            Some("\\\\")
+        } else {
+            None
+        };
+
+        if let Some(sep) = matched_sep {
             let drive = bytes[i] as char;
-            let user_start = i + 11;
-            if let Some(rel_end) = input[user_start..].find("\\\\") {
-                let username = &input[user_start..user_start + rel_end];
-                if !username.is_empty()
-                    && username.len() <= 64
-                    && !username.eq_ignore_ascii_case("[USER]")
+            let prefix_len = 1 + 1 + sep.len() + 5 + sep.len();
+            let user_start = i + prefix_len;
+            let rest = &input[user_start..];
+
+            let next_sep = rest.find(sep);
+            let next_quote = rest.find('"');
+            let (rel_end, emit_sep) = match (next_sep, next_quote) {
+                (Some(s), Some(q)) if s < q => (Some(s), Some(sep)),
+                (Some(s), None) => (Some(s), Some(sep)),
+                (_, Some(q)) => (Some(q), None),
+                (None, None) => (None, None),
+            };
+
+            if let Some(rel_end) = rel_end {
+                let username = &rest[..rel_end];
+                let valid_user = !username.is_empty()
+                    && !is_system_profile_name(username)
                     && !username.contains('\\')
                     && !username.contains('/')
                     && !username.contains('"')
                     && !username.contains('\n')
                     && !username.contains('\r')
-                {
+                    && (!username.contains(' ') || username.chars().count() <= 64);
+                if valid_user {
                     out.push(drive);
-                    out.push_str(":\\\\Users\\\\[USER]\\\\");
-                    i = user_start + rel_end + 2;
+                    out.push(':');
+                    out.push_str(sep);
+                    out.push_str("Users");
+                    out.push_str(sep);
+                    out.push_str("[USER]");
+                    if let Some(trailing) = emit_sep {
+                        out.push_str(trailing);
+                        i = user_start + rel_end + trailing.len();
+                    } else {
+                        i = user_start + rel_end;
+                    }
                     continue;
                 }
             }
@@ -288,7 +489,14 @@ fn sanitize_jsonrpc_id(id: Option<Value>) -> Option<Value> {
     match id {
         None => None,
         Some(Value::Null) => Some(Value::Null),
-        Some(Value::Number(n)) => Some(Value::Number(n)),
+        Some(Value::Number(n)) => {
+            let repr = n.to_string();
+            if repr.len() >= 13 && !clipaegis_guard::scan_secrets(&repr).is_empty() {
+                Some(Value::Null)
+            } else {
+                Some(Value::Number(n))
+            }
+        }
         Some(Value::Bool(b)) => Some(Value::Bool(b)),
         Some(Value::String(s)) => Some(Value::String(enforce_outbound_redaction(&s))),
         // JSON-RPC 2.0 `id` SHOULD be String, Number, or Null; coerce unexpected containers safely.
@@ -418,7 +626,24 @@ fn read_next_frame<R: BufRead>(
                 if hdr_trimmed.is_empty() {
                     break;
                 }
+                let Some((hdr_name, _hdr_val)) = hdr_trimmed.split_once(':') else {
+                    return Err("Malformed MCP header line: missing ':' separator".to_string());
+                };
+                if hdr_name.trim().is_empty()
+                    || !hdr_name
+                        .trim()
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err("Malformed MCP header name".to_string());
+                }
                 if let Some(rest) = strip_ascii_prefix_ignore_case(hdr_trimmed, "content-length:") {
+                    if content_len.is_some() {
+                        return Err(
+                            "Duplicate Content-Length header rejected (framing ambiguity)"
+                                .to_string(),
+                        );
+                    }
                     content_len = Some(parse_content_length_value(rest)?);
                 }
             }
@@ -649,7 +874,7 @@ fn handle_tools_call(vault: &mut Vault, req_id: Value, params: Option<&Value>) -
         "search_clips" => tool_search_clips(vault, args),
         "get_clip_redacted" => tool_get_clip_redacted(vault, args),
         "sanitize_text_for_ai" => tool_sanitize_text_for_ai(args),
-        "vault_security_status" => tool_vault_security_status(vault),
+        "vault_security_status" => tool_vault_security_status(vault, args),
         _ => {
             let safe_err = enforce_outbound_redaction(&format!("Unknown tool: {tool_name}"));
             return jsonrpc_error(req_id, ERR_INVALID_PARAMS, &safe_err);
@@ -657,6 +882,18 @@ fn handle_tools_call(vault: &mut Vault, req_id: Value, params: Option<&Value>) -
     };
 
     jsonrpc_result(req_id, result)
+}
+
+fn reject_unknown_args(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
+    for key in args.keys() {
+        if !allowed.contains(&key.as_str()) {
+            let safe_key = enforce_outbound_redaction(key);
+            return Err(format!(
+                "unexpected parameter '{safe_key}' is not permitted by tool schema"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_limit(args: &Map<String, Value>, default: usize) -> Result<usize, String> {
@@ -695,7 +932,16 @@ fn parse_kind_filter(args: &Map<String, Value>) -> Result<Option<ClipKind>, Stri
     }
 }
 
-fn redact_entry_to_json(entry: &ClipEntry, score: Option<i64>) -> Value {
+struct RedactedEntryFields {
+    safe_id: String,
+    safe_text: String,
+    safe_ocr: Option<String>,
+    safe_source_app: String,
+    safe_tags: Vec<String>,
+    redacted_rules: Vec<String>,
+}
+
+fn build_redacted_entry_fields(entry: &ClipEntry) -> RedactedEntryFields {
     let mut rule_ids = BTreeSet::new();
     for m in clipaegis_guard::scan_secrets(&entry.text) {
         rule_ids.insert(enforce_outbound_redaction(&m.rule_id));
@@ -706,33 +952,42 @@ fn redact_entry_to_json(entry: &ClipEntry, score: Option<i64>) -> Value {
         }
     }
 
-    let safe_id = enforce_outbound_redaction(&entry.id);
-    let safe_text = enforce_outbound_redaction(&entry.text);
-    let safe_ocr = entry.ocr_text.as_deref().map(enforce_outbound_redaction);
-    let safe_source_app = enforce_outbound_redaction(&entry.source_app);
-    let safe_tags: Vec<String> = entry
-        .tags
-        .iter()
-        .map(|t| enforce_outbound_redaction(t))
-        .collect();
-    let redacted_rules: Vec<String> = rule_ids.into_iter().collect();
-    let redacted_char_count = safe_text.chars().count();
+    RedactedEntryFields {
+        safe_id: enforce_outbound_redaction(&entry.id),
+        safe_text: enforce_outbound_redaction(&entry.text),
+        safe_ocr: entry.ocr_text.as_deref().map(enforce_outbound_redaction),
+        safe_source_app: enforce_outbound_redaction(&entry.source_app),
+        safe_tags: entry
+            .tags
+            .iter()
+            .map(|t| enforce_outbound_redaction(t))
+            .collect(),
+        redacted_rules: rule_ids.into_iter().collect(),
+    }
+}
+
+fn redacted_fields_to_json(
+    entry: &ClipEntry,
+    fields: RedactedEntryFields,
+    score: Option<i64>,
+) -> Value {
+    let redacted_char_count = fields.safe_text.chars().count();
 
     let mut obj = json!({
-        "id": safe_id,
+        "id": fields.safe_id,
         "kind": entry.kind.as_str(),
-        "text": safe_text,
-        "ocr_text": safe_ocr,
+        "text": fields.safe_text,
+        "ocr_text": fields.safe_ocr,
         "has_image": entry.image_png_b64.is_some(),
         "image_dims": entry.image_dims,
-        "source_app": safe_source_app,
+        "source_app": fields.safe_source_app,
         "created_at_ms": entry.created_at_ms,
         "updated_at_ms": entry.updated_at_ms,
         "pinned": entry.pinned,
-        "tags": safe_tags,
+        "tags": fields.safe_tags,
         "char_count": redacted_char_count,
         "sanitized": true,
-        "redacted_rule_ids": redacted_rules
+        "redacted_rule_ids": fields.redacted_rules
     });
 
     if let (Some(sc), Some(map)) = (score, obj.as_object_mut()) {
@@ -742,7 +997,15 @@ fn redact_entry_to_json(entry: &ClipEntry, score: Option<i64>) -> Value {
     obj
 }
 
+fn redact_entry_to_json(entry: &ClipEntry, score: Option<i64>) -> Value {
+    let fields = build_redacted_entry_fields(entry);
+    redacted_fields_to_json(entry, fields, score)
+}
+
 fn tool_list_recent_clips(vault: &Vault, args: &Map<String, Value>) -> Value {
+    if let Err(e) = reject_unknown_args(args, &["limit", "kind", "pinned_only"]) {
+        return tool_text_result(&e, true);
+    }
     let limit = match parse_limit(args, 20) {
         Ok(l) => l,
         Err(e) => return tool_text_result(&e, true),
@@ -776,6 +1039,9 @@ fn tool_list_recent_clips(vault: &Vault, args: &Map<String, Value>) -> Value {
 }
 
 fn tool_search_clips(vault: &Vault, args: &Map<String, Value>) -> Value {
+    if let Err(e) = reject_unknown_args(args, &["query", "limit"]) {
+        return tool_text_result(&e, true);
+    }
     let raw_query = match args.get("query").and_then(Value::as_str) {
         Some(q) => q,
         None => {
@@ -788,37 +1054,26 @@ fn tool_search_clips(vault: &Vault, args: &Map<String, Value>) -> Value {
     };
 
     // Score strictly against ALREADY-REDACTED representations so search cannot be abused
-    // as a character-by-character oracle against any secret in a poisoned vault.
+    // as a character-by-character oracle against any secret in a poisoned vault, reusing
+    // the redacted fields once for both scoring and JSON output.
     let safe_query = enforce_outbound_redaction(raw_query);
 
     let mut scored: Vec<(i64, i64, Value)> = Vec::new();
     for entry in vault.entries() {
-        let safe_text = enforce_outbound_redaction(&entry.text);
-        let safe_ocr = entry
-            .ocr_text
-            .as_deref()
-            .map(enforce_outbound_redaction)
-            .unwrap_or_default();
-        let safe_tags: Vec<String> = entry
-            .tags
-            .iter()
-            .map(|t| enforce_outbound_redaction(t))
-            .collect();
-        let safe_source = enforce_outbound_redaction(&entry.source_app);
-
+        let fields = build_redacted_entry_fields(entry);
         let searchable = format!(
             "{} {} {} {}",
-            safe_text,
-            safe_ocr,
-            safe_tags.join(" "),
-            safe_source
+            fields.safe_text,
+            fields.safe_ocr.as_deref().unwrap_or(""),
+            fields.safe_tags.join(" "),
+            fields.safe_source_app
         );
 
         if let Some(score) = clipaegis_guard::search_score(&safe_query, &searchable) {
             scored.push((
                 score,
                 entry.updated_at_ms,
-                redact_entry_to_json(entry, Some(score)),
+                redacted_fields_to_json(entry, fields, Some(score)),
             ));
         }
     }
@@ -840,6 +1095,9 @@ fn tool_search_clips(vault: &Vault, args: &Map<String, Value>) -> Value {
 }
 
 fn tool_get_clip_redacted(vault: &Vault, args: &Map<String, Value>) -> Value {
+    if let Err(e) = reject_unknown_args(args, &["id"]) {
+        return tool_text_result(&e, true);
+    }
     let id = match args.get("id").and_then(Value::as_str) {
         Some(s) if !s.trim().is_empty() => s.trim(),
         _ => {
@@ -866,12 +1124,15 @@ fn tool_get_clip_redacted(vault: &Vault, args: &Map<String, Value>) -> Value {
 }
 
 fn tool_sanitize_text_for_ai(args: &Map<String, Value>) -> Value {
+    if let Err(e) = reject_unknown_args(args, &["text"]) {
+        return tool_text_result(&e, true);
+    }
     let raw_text = match args.get("text").and_then(Value::as_str) {
-        Some(t) => t,
+        Some(t) => Zeroizing::new(t.to_string()),
         None => return tool_text_result("parameter 'text' is required and must be a string", true),
     };
 
-    let matches = clipaegis_guard::scan_secrets(raw_text);
+    let matches = clipaegis_guard::scan_secrets(&raw_text);
     let mut rule_ids = BTreeSet::new();
     let mut categories = BTreeSet::new();
     for m in &matches {
@@ -879,9 +1140,10 @@ fn tool_sanitize_text_for_ai(args: &Map<String, Value>) -> Value {
         categories.insert(enforce_outbound_redaction(&m.category));
     }
 
-    let cleaned_urls_only = clipaegis_guard::clean_tracking_urls(raw_text);
-    let urls_cleaned = cleaned_urls_only != raw_text;
-    let sanitized_text = enforce_outbound_redaction(raw_text);
+    let cleaned_urls_only = Zeroizing::new(clipaegis_guard::clean_tracking_urls(&raw_text));
+    let urls_cleaned = *cleaned_urls_only != *raw_text;
+    let sanitized_text = enforce_outbound_redaction(&raw_text);
+    let modified = sanitized_text != *raw_text;
 
     let rule_vec: Vec<String> = rule_ids.into_iter().collect();
     let cat_vec: Vec<String> = categories.into_iter().collect();
@@ -892,13 +1154,16 @@ fn tool_sanitize_text_for_ai(args: &Map<String, Value>) -> Value {
         "redacted_rule_ids": rule_vec,
         "redacted_categories": cat_vec,
         "urls_cleaned": urls_cleaned,
-        "modified": sanitized_text != raw_text,
+        "modified": modified,
         "mandatory_redaction": true
     });
     tool_json_result(&payload, false)
 }
 
-fn tool_vault_security_status(vault: &Vault) -> Value {
+fn tool_vault_security_status(vault: &Vault, args: &Map<String, Value>) -> Value {
+    if let Err(e) = reject_unknown_args(args, &[]) {
+        return tool_text_result(&e, true);
+    }
     let entries = vault.entries();
     let pinned_count = entries.iter().filter(|e| e.pinned).count();
     let unpinned_count = entries.len().saturating_sub(pinned_count);
@@ -918,6 +1183,7 @@ fn tool_vault_security_status(vault: &Vault) -> Value {
 
     let cfg = vault.config();
     let detector_count = clipaegis_guard::detector_catalog().len();
+    let dpapi_active = vault.is_dpapi_backed();
 
     let payload = json!({
         "total_entries": entries.len(),
@@ -933,9 +1199,9 @@ fn tool_vault_security_status(vault: &Vault) -> Value {
         "auto_clear_secrets_secs": cfg.auto_clear_secrets_secs,
         "blocked_secrets_count": cfg.blocked_secrets_count,
         "incognito_paused": vault.is_incognito(),
-        "dpapi_key_wrapping_active": true,
+        "dpapi_key_wrapping_active": dpapi_active,
         "aead_cipher": "AES-256-GCM",
-        "dpapi_aead_active": true,
+        "dpapi_aead_active": dpapi_active,
         "mandatory_mcp_redaction": true,
         "detector_rule_count": detector_count,
         "max_mcp_frame_bytes": MAX_MCP_FRAME_BYTES
@@ -1217,5 +1483,133 @@ mod tests {
             assert_eq!(parsed["result"]["serverInfo"]["name"], SERVER_NAME);
             assert_eq!(parsed["result"]["serverInfo"]["version"], SERVER_VERSION);
         }
+    }
+
+    #[test]
+    fn rejects_duplicate_content_length_and_malformed_headers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x42; 32]).expect("vault");
+
+        let dup_cl = b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+        let mut out = Vec::new();
+        let err = process_mcp_stream(&mut vault, Cursor::new(dup_cl), &mut out)
+            .expect_err("duplicate Content-Length must be rejected");
+        assert!(err.contains("Duplicate Content-Length"));
+        assert!(out.is_empty());
+
+        let bad_hdr = b"Content-Length: 2\r\nNotAValidHeaderLine\r\n\r\n{}".to_vec();
+        let err2 = process_mcp_stream(&mut vault, Cursor::new(bad_hdr), &mut out)
+            .expect_err("header line without ':' must be rejected");
+        assert!(err2.contains("missing ':'"));
+    }
+
+    #[test]
+    fn enforces_additional_properties_false_and_sanitizes_numeric_card_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x51; 32]).expect("vault");
+
+        // Attempt to pass unauthorized `raw: true` parameter to list_recent_clips
+        let raw_attempt = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "list_recent_clips",
+                "arguments": { "limit": 5, "raw": true }
+            }
+        })
+        .to_string();
+        let resp = handle_jsonrpc_message(&mut vault, &raw_attempt).expect("response");
+        let parsed: Value = serde_json::from_str(&resp).expect("valid json");
+        assert_eq!(parsed["result"]["isError"], true);
+        assert!(parsed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not permitted"));
+
+        // Numeric JSON-RPC id holding a 16-digit Luhn-valid Visa number must be scrubbed to null
+        let card_id_req = r#"{"jsonrpc":"2.0","id":4532015112830366,"method":"ping"}"#;
+        let card_resp = handle_jsonrpc_message(&mut vault, card_id_req).expect("response");
+        assert!(!card_resp.contains("4532015112830366"));
+        let card_parsed: Value = serde_json::from_str(&card_resp).expect("valid json");
+        assert!(card_parsed["id"].is_null());
+    }
+
+    #[test]
+    fn synced_mcp_stream_zeroizes_after_panic_wipe_and_fails_closed_on_tamper() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Empty directory: synced stream opens read-only with 0 disk writes
+        let empty_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "list_recent_clips", "arguments": {} }
+            })
+        );
+        let mut out_empty = Vec::new();
+        process_mcp_stream_synced(dir.path(), Cursor::new(empty_req.into_bytes()), &mut out_empty)
+            .expect("empty synced stream");
+        assert!(
+            !dir.path().join("master.key.dpapi").exists(),
+            "read-only synced MCP must not create master.key.dpapi on empty dir"
+        );
+
+        // 2. Populate DPAPI vault, open a synced session, then Panic Wipe disk state!
+        let mut writer = Vault::open(dir.path()).expect("open DPAPI vault");
+        writer
+            .insert_text(
+                "Pre-wipe note visible before wipe".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                vec![],
+                false,
+            )
+            .expect("insert");
+
+        let mut synced_vault = Vault::open_readonly(dir.path()).expect("open readonly");
+        let mut stamp = VaultDiskStamp::probe(dir.path()).ok();
+        assert_eq!(synced_vault.entries().len(), 1);
+
+        // Execute Panic Wipe (deletes vault.aegis + rotates master.key.dpapi)
+        writer.panic_wipe().expect("panic wipe");
+        assert!(!dir.path().join("vault.aegis").exists());
+
+        // Sync MUST clear previously loaded RAM clips immediately (0 resurrected clips)
+        sync_vault_from_disk(dir.path(), &mut synced_vault, &mut stamp)
+            .expect("post-wipe sync succeeds with empty vault");
+        assert!(
+            synced_vault.entries().is_empty(),
+            "MCP server must never serve stale RAM clips after Panic Wipe"
+        );
+
+        // 3. Re-insert, sync, then flip 1 bit in vault.aegis -> sync MUST fail closed and clear RAM!
+        writer
+            .insert_text(
+                "Fresh clip before tamper".to_string(),
+                ClipKind::Text,
+                "Code.exe".to_string(),
+                vec![],
+                false,
+            )
+            .expect("re-insert");
+        sync_vault_from_disk(dir.path(), &mut synced_vault, &mut stamp).expect("resync ok");
+        assert_eq!(synced_vault.entries().len(), 1);
+
+        let vault_path = dir.path().join("vault.aegis");
+        let mut tampered = std::fs::read(&vault_path).expect("read vault");
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0x01;
+        std::fs::write(&vault_path, &tampered).expect("write tampered");
+
+        let err = sync_vault_from_disk(dir.path(), &mut synced_vault, &mut stamp)
+            .expect_err("tampered vault must fail sync");
+        assert!(!err.is_empty());
+        assert!(
+            synced_vault.entries().is_empty(),
+            "stale RAM entries must be zeroized on tampered-vault sync failure"
+        );
     }
 }

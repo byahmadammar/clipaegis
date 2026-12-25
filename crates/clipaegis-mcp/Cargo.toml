@@ -12,6 +12,8 @@ clipaegis-crypto.workspace = true
 clipaegis-guard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

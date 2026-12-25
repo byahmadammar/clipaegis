@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use zeroize::Zeroizing;
 
 const MAX_STDIN_REDACT_BYTES: usize = 16 * 1024 * 1024;
 const MIN_EXPECTED_DETECTORS: usize = 65;
@@ -262,6 +263,12 @@ fn format_entry_value(entry: &ClipEntry, raw: bool, score: Option<i64>) -> Value
         })
         .collect();
 
+    let char_count = if raw {
+        entry.char_count
+    } else {
+        text.chars().count()
+    };
+
     let mut val = json!({
         "id": entry.id,
         "kind": entry.kind.as_str(),
@@ -274,7 +281,7 @@ fn format_entry_value(entry: &ClipEntry, raw: bool, score: Option<i64>) -> Value
         "updated_at_ms": entry.updated_at_ms,
         "pinned": entry.pinned,
         "tags": tags,
-        "char_count": entry.char_count,
+        "char_count": char_count,
         "redacted": !raw
     });
 
@@ -353,7 +360,7 @@ fn cmd_list(
     raw: bool,
 ) -> Result<(), String> {
     let kind_filter = parse_kind_opt(kind)?;
-    let vault = Vault::open(data_dir).map_err(|e| format!("Failed to open vault: {e}"))?;
+    let vault = Vault::open_readonly(data_dir).map_err(|e| format!("Failed to open vault: {e}"))?;
     let cap = limit.max(1);
 
     let items: Vec<(Value, Option<i64>)> = vault
@@ -390,7 +397,7 @@ fn cmd_search(
     as_json: bool,
     raw: bool,
 ) -> Result<(), String> {
-    let vault = Vault::open(data_dir).map_err(|e| format!("Failed to open vault: {e}"))?;
+    let vault = Vault::open_readonly(data_dir).map_err(|e| format!("Failed to open vault: {e}"))?;
     let cap = limit.max(1);
 
     let mut matched: Vec<(i64, i64, Value)> = Vec::new();
@@ -467,11 +474,11 @@ fn cmd_redact(
     clean_urls_only: bool,
     as_json: bool,
 ) -> Result<(), String> {
-    let raw = match (input, use_stdin) {
+    let raw = Zeroizing::new(match (input, use_stdin) {
         (Some(text), _) => text,
         (None, true) => {
             let stdin = io::stdin();
-            let mut buf = Vec::new();
+            let mut buf = Zeroizing::new(Vec::new());
             stdin
                 .lock()
                 .take((MAX_STDIN_REDACT_BYTES as u64) + 1)
@@ -482,16 +489,17 @@ fn cmd_redact(
                     "stdin input exceeds maximum allowed size of {MAX_STDIN_REDACT_BYTES} bytes"
                 ));
             }
-            String::from_utf8(buf).map_err(|_| "stdin input is not valid UTF-8".to_string())?
+            String::from_utf8(std::mem::take(&mut *buf))
+                .map_err(|_| "stdin input is not valid UTF-8".to_string())?
         }
         (None, false) => {
             return Err("Provide either --input <TEXT> or --stdin".to_string());
         }
-    };
+    });
 
     if clean_urls_only {
         let cleaned = clipaegis_guard::clean_tracking_urls(&raw);
-        let modified = cleaned != raw;
+        let modified = cleaned != *raw;
         if as_json {
             let payload = json!({
                 "output": cleaned,
@@ -517,7 +525,7 @@ fn cmd_redact(
         rule_ids.insert(m.rule_id.clone());
     }
     let scrubbed = clipaegis_mcp::enforce_outbound_redaction(&raw);
-    let modified = scrubbed != raw;
+    let modified = scrubbed != *raw;
 
     if as_json {
         let rules: Vec<String> = rule_ids.into_iter().collect();
