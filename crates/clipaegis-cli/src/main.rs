@@ -804,7 +804,7 @@ mod tests {
         let local_appdata = Path::new(r"C:\Users\alex\AppData\Local");
         let roaming_appdata = Path::new(r"C:\Users\alex\AppData\Roaming");
         let winget_exe_dir = Path::new(
-            r"C:\Users\alex\AppData\Local\Microsoft\WinGet\Packages\byahmadammar.ClipAegis_1.0.0\ClipAegis-v1.0.0-Portable",
+            r"C:\Users\alex\AppData\Local\Microsoft\WinGet\Packages\byahmadammar.ClipAegis_1.1.0\ClipAegis-v1.1.0-Portable",
         );
         let winget_data_dir = winget_exe_dir.join("data");
 
@@ -830,5 +830,22 @@ mod tests {
         );
         assert!(!ok_rogue);
         assert!(err_rogue.is_some());
+    }
+
+    #[test]
+    fn cli_version_and_detector_baseline_match_workspace_package() {
+        use clap::CommandFactory;
+
+        let mut cmd = Cli::command();
+        assert_eq!(cmd.get_version(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.0");
+
+        let help_text = cmd.render_help().to_string();
+        assert!(
+            help_text.contains("65-rule"),
+            "CLI help must advertise 65-rule Secret Firewall"
+        );
+        assert_eq!(MIN_EXPECTED_DETECTORS, 65);
+        assert_eq!(clipaegis_guard::detector_catalog().len(), 65);
     }
 }

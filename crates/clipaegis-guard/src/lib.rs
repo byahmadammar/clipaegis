@@ -185,7 +185,8 @@ pub fn classify_text_kind(text: &str) -> &'static str {
 }
 
 /// Normalizes Latin and Arabic text for search (Unicode lowercase, unifies
-/// Arabic Alef/Teh-Marbuta/Yeh/Hamza variants, strips tatweel and tashkeel,
+/// Arabic Alef/Teh-Marbuta/Yeh/Hamza variants, converts Arabic-Indic and
+/// Extended Arabic-Indic digits to ASCII `0..9`, strips tatweel and tashkeel,
 /// and collapses whitespace).
 pub fn normalize_for_search(input: &str) -> String {
     search::normalize_for_search_impl(input)

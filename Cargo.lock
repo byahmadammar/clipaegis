@@ -383,7 +383,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clipaegis-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clap",
  "clipaegis-crypto",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "clipaegis-crypto"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aead",
  "aes-gcm",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "clipaegis-guard"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "regex",
  "serde",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "clipaegis-gui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "chrono",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "clipaegis-mcp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clipaegis-crypto",
  "clipaegis-guard",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "clipaegis-win"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clipaegis-guard",
  "image",

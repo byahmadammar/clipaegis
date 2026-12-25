@@ -1,5 +1,6 @@
 mod app;
 mod demo;
+mod exclusions;
 mod i18n;
 mod icons;
 mod theme;
@@ -43,17 +44,30 @@ pub fn run_gui(data_dir: PathBuf, popup_mode: bool) -> Result<(), String> {
         }
     };
 
+    let version = env!("CARGO_PKG_VERSION");
     let (width, height, title) = if popup_mode {
-        (920.0, 680.0, "ClipAegis v1.0.0 — Quick-Paste Vault HUD")
+        (
+            920.0,
+            680.0,
+            format!("ClipAegis v{version} — Quick-Paste Vault HUD"),
+        )
     } else {
-        (1360.0, 840.0, "ClipAegis v1.0.0 — Zero-Cloud DPAPI Vault")
+        (
+            1360.0,
+            840.0,
+            format!("ClipAegis v{version} — Zero-Cloud DPAPI Vault"),
+        )
     };
-    let options = theme::make_native_options(title, width, height, popup_mode);
+    let options = theme::make_native_options(&title, width, height, popup_mode);
 
     eframe::run_native(
         "ClipAegis",
         options,
-        Box::new(move |cc| Ok(Box::new(ClipAegisApp::new_live(cc, vault, popup_mode)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ClipAegisApp::new_live(
+                cc, vault, data_dir, popup_mode,
+            )))
+        }),
     )
     .map_err(|e| {
         let safe_err = clipaegis_guard::sanitize_and_redact(&format!("GUI runtime error: {e}"));
@@ -83,12 +97,11 @@ pub fn capture_demo_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String> 
     let result_slot = Arc::new(Mutex::new(CaptureResultSlot::default()));
     let slot_for_app = Arc::clone(&result_slot);
 
-    let options = theme::make_native_options(
-        "ClipAegis v1.0.0 — Zero-Cloud DPAPI Vault",
-        1360.0,
-        840.0,
-        false,
+    let title = format!(
+        "ClipAegis v{} — Zero-Cloud DPAPI Vault",
+        env!("CARGO_PKG_VERSION")
     );
+    let options = theme::make_native_options(&title, 1360.0, 840.0, false);
 
     eframe::run_native(
         "ClipAegis Demo Capture",
@@ -124,6 +137,7 @@ pub fn capture_demo_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clipaegis_crypto::ClipKind;
     use clipaegis_guard::{clean_tracking_urls, sanitize_and_redact, search_score};
 
     #[test]
@@ -141,6 +155,22 @@ mod tests {
         assert_eq!(icon.width, 64);
         assert_eq!(icon.height, 64);
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn theme_visuals_harden_both_dark_and_light_modes() {
+        let ctx = egui::Context::default();
+        theme::configure_visuals(&ctx);
+
+        let dark_style = ctx.style_of(egui::Theme::Dark);
+        let light_style = ctx.style_of(egui::Theme::Light);
+
+        assert!(dark_style.visuals.dark_mode);
+        assert!(light_style.visuals.dark_mode);
+        assert_eq!(dark_style.visuals.panel_fill, theme::BG_OBSIDIAN);
+        assert_eq!(light_style.visuals.panel_fill, theme::BG_OBSIDIAN);
+        assert_eq!(dark_style.visuals.window_fill, theme::SURFACE_SLATE);
+        assert_eq!(light_style.visuals.window_fill, theme::SURFACE_SLATE);
     }
 
     #[test]
@@ -185,6 +215,234 @@ mod tests {
         );
         // Each logical line is one pure-Arabic section, plus one newline section between lines.
         assert_eq!(job.sections.len(), lines.len() * 2 - 1);
+    }
+
+    #[test]
+    fn arabic_and_english_relative_time_char_count_and_labels() {
+        // Relative time EN + AR
+        assert_eq!(i18n::format_relative_time(0, false), "just now");
+        assert_eq!(i18n::format_relative_time(42, false), "just now");
+        assert_eq!(i18n::format_relative_time(180, false), "3m ago");
+        assert_eq!(i18n::format_relative_time(7_200, false), "2h ago");
+        assert_eq!(i18n::format_relative_time(259_200, false), "3d ago");
+
+        assert_eq!(i18n::format_relative_time(-5, true), "الآن");
+        assert_eq!(i18n::format_relative_time(30, true), "الآن");
+        assert_eq!(i18n::format_relative_time(300, true), "منذ 5 د");
+        assert_eq!(i18n::format_relative_time(10_800, true), "منذ 3 س");
+        assert_eq!(i18n::format_relative_time(172_800, true), "منذ 2 ي");
+
+        assert_eq!(
+            i18n::relative_time_tokens(300, true),
+            vec!["منذ".to_owned(), "5".to_owned(), "د".to_owned()]
+        );
+
+        // Char count EN + AR
+        assert_eq!(i18n::format_char_count(132, false), "132 chars");
+        assert_eq!(i18n::format_char_count(132, true), "132 حرف");
+        assert_eq!(
+            i18n::char_count_tokens(132, true),
+            vec!["132".to_owned(), "حرف".to_owned()]
+        );
+
+        // Footer & UI chrome labels EN + AR
+        assert_eq!(i18n::EN.btn_clear, "Clear");
+        assert_eq!(i18n::AR.btn_clear, "مسح");
+        assert_eq!(i18n::EN.zero_disk_label, "0 Disk Writes");
+        assert_eq!(i18n::AR.zero_disk_label, "0 كتابة على القرص");
+        assert_eq!(i18n::EN.secret_blocked_title, "Secret Blocked!");
+        assert_eq!(i18n::AR.secret_blocked_title, "تم حجب سر!");
+        assert_eq!(i18n::EN.pinned_strip_title, "Pinned");
+        assert_eq!(i18n::AR.pinned_strip_title, "المثبّتة");
+        assert_eq!(i18n::format_excluded_pill(11, false), "11 Excluded");
+        assert_eq!(i18n::format_excluded_pill(11, true), "11 مستبعدة");
+        assert_eq!(i18n::format_rules_pill(65, false), "65+ Rules");
+        assert_eq!(i18n::format_rules_pill(65, true), "65 قاعدة");
+        assert_eq!(i18n::format_mcp_pill(false), "MCP Redacted");
+        assert_eq!(i18n::format_mcp_pill(true), "MCP منقّح");
+    }
+
+    #[test]
+    fn normalize_excluded_process_name_validates_and_normalizes() {
+        use exclusions::{normalize_excluded_process_name, ExclusionError};
+
+        assert_eq!(
+            normalize_excluded_process_name("  ProtonPass  "),
+            Ok("protonpass.exe".to_owned())
+        );
+        assert_eq!(
+            normalize_excluded_process_name("Bitwarden.EXE"),
+            Ok("bitwarden.exe".to_owned())
+        );
+        assert_eq!(
+            normalize_excluded_process_name("1Password.exe"),
+            Ok("1password.exe".to_owned())
+        );
+        assert_eq!(
+            normalize_excluded_process_name("my-vault_2"),
+            Ok("my-vault_2.exe".to_owned())
+        );
+
+        assert_eq!(
+            normalize_excluded_process_name("   "),
+            Err(ExclusionError::Empty)
+        );
+        assert_eq!(
+            normalize_excluded_process_name("مفكرة.exe"),
+            Err(ExclusionError::NotAscii)
+        );
+        assert_eq!(
+            normalize_excluded_process_name(r"C:\Apps\keepassxc.exe"),
+            Err(ExclusionError::InvalidChars)
+        );
+        assert_eq!(
+            normalize_excluded_process_name("../evil.exe"),
+            Err(ExclusionError::InvalidChars)
+        );
+        assert_eq!(
+            normalize_excluded_process_name(".exe"),
+            Err(ExclusionError::InvalidFilename)
+        );
+        assert_eq!(
+            normalize_excluded_process_name("---"),
+            Err(ExclusionError::InvalidFilename)
+        );
+    }
+
+    #[test]
+    fn exclusion_list_add_remove_reset_matches_and_persists() {
+        use exclusions::{ExclusionError, ExclusionList};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut list = ExclusionList::load_from_dir(dir.path());
+        let default_len = list.len();
+        assert!(default_len >= 11);
+        assert!(list.matches_process(r"C:\Program Files\Bitwarden\Bitwarden.exe"));
+
+        // Add custom app without .exe and reject duplicate
+        assert_eq!(list.add("  Signal  "), Ok("signal.exe".to_owned()));
+        assert_eq!(list.add("SIGNAL.EXE"), Err(ExclusionError::Duplicate));
+        assert!(list.matches_process("Signal.exe"));
+        assert_eq!(list.len(), default_len + 1);
+
+        // Persist and reload from portable data_dir
+        list.save_to_dir(dir.path()).expect("save exclusions");
+        let mut reloaded = ExclusionList::load_from_dir(dir.path());
+        assert_eq!(reloaded.len(), default_len + 1);
+        assert!(reloaded.matches_process("signal.exe"));
+
+        // Remove entry and verify reset_defaults restores built-ins cleanly
+        assert!(reloaded.remove("bitwarden"));
+        assert!(!reloaded.matches_process("Bitwarden.exe"));
+        assert!(!reloaded.remove("nonexistent.exe"));
+
+        reloaded.reset_defaults();
+        assert_eq!(reloaded.len(), default_len);
+        assert!(reloaded.matches_process("Bitwarden.exe"));
+        assert!(!reloaded.matches_process("signal.exe"));
+    }
+
+    #[test]
+    fn keyboard_escape_navigation_and_quick_paste_resolution() {
+        use app::{
+            resolve_escape_action, resolve_navigation_index, resolve_quick_paste_slot, EscapeAction,
+        };
+        use egui::Key;
+
+        // Layered Esc priority
+        assert_eq!(
+            resolve_escape_action(true, true, true, true),
+            EscapeAction::CloseModal
+        );
+        assert_eq!(
+            resolve_escape_action(false, true, true, true),
+            EscapeAction::ClearSearch
+        );
+        assert_eq!(
+            resolve_escape_action(false, false, true, true),
+            EscapeAction::HideHud
+        );
+        assert_eq!(
+            resolve_escape_action(false, false, true, false),
+            EscapeAction::BlurSearch
+        );
+        assert_eq!(
+            resolve_escape_action(false, false, false, false),
+            EscapeAction::NoOp
+        );
+
+        // Bounded Up / Down navigation
+        assert_eq!(resolve_navigation_index(0, 0, 1), None);
+        assert_eq!(resolve_navigation_index(0, 4, -1), Some(0));
+        assert_eq!(resolve_navigation_index(0, 4, 1), Some(1));
+        assert_eq!(resolve_navigation_index(3, 4, 1), Some(3));
+        assert_eq!(resolve_navigation_index(3, 4, -1), Some(2));
+
+        // 1..9 quick-paste respects text_editing, modal_open, and filtered_len
+        assert_eq!(
+            resolve_quick_paste_slot(Key::Num1, false, false, 5),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_quick_paste_slot(Key::Num5, false, false, 5),
+            Some(4)
+        );
+        assert_eq!(resolve_quick_paste_slot(Key::Num6, false, false, 5), None);
+        assert_eq!(resolve_quick_paste_slot(Key::Num1, true, false, 5), None);
+        assert_eq!(resolve_quick_paste_slot(Key::Num1, false, true, 5), None);
+        assert_eq!(resolve_quick_paste_slot(Key::P, false, false, 5), None);
+    }
+
+    #[test]
+    fn pinned_strip_entries_and_chip_labels_respect_order_and_limit() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(temp_dir.path(), [0x33u8; 32]).expect("vault");
+
+        let unpinned = vault
+            .insert_text(
+                "regular unpinned clip".to_owned(),
+                ClipKind::Text,
+                "Notepad.exe".to_owned(),
+                Vec::new(),
+                false,
+            )
+            .expect("insert")
+            .expect("entry");
+        let p1 = vault
+            .insert_text(
+                "\n   pub fn seal_frame() -> Result<()> {\n    Ok(())\n}".to_owned(),
+                ClipKind::Code,
+                "Code.exe".to_owned(),
+                Vec::new(),
+                false,
+            )
+            .expect("insert")
+            .expect("entry");
+        let p2 = vault
+            .insert_text(
+                "إعدادات الأمان المحلية للخزنة المشفرة".to_owned(),
+                ClipKind::Text,
+                "Notepad.exe".to_owned(),
+                Vec::new(),
+                false,
+            )
+            .expect("insert")
+            .expect("entry");
+        let _ = vault.set_pinned(&p1.id, true);
+        let _ = vault.set_pinned(&p2.id, true);
+        assert!(!unpinned.pinned);
+
+        let strip = app::pinned_strip_entries(vault.entries(), 6);
+        assert_eq!(strip.len(), 2);
+        assert!(strip.iter().all(|e| e.pinned));
+
+        let capped = app::pinned_strip_entries(vault.entries(), 1);
+        assert_eq!(capped.len(), 1);
+
+        let code_entry = vault.get_by_id(&p1.id).expect("code entry");
+        let label = app::pinned_chip_label(code_entry, 20);
+        assert!(label.starts_with("pub fn seal_frame()"));
+        assert!(label.ends_with("..."));
     }
 
     #[test]

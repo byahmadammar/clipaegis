@@ -18,15 +18,18 @@ use clipaegis_win::{
     HotkeyAction, ListenerHandle, WinEvent,
 };
 use egui::{
-    Align, Button, Color32, ColorImage, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
-    ViewportCommand,
+    Align, Button, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Layout, Margin,
+    Modifiers, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
+    TextureOptions, Ui, Vec2, ViewportCommand,
 };
 
 use crate::demo::{demo_secret_banner, ClipFilter, DemoCaptureController, SecretShieldBanner};
+use crate::exclusions::{is_builtin_excluded_process, ExclusionError, ExclusionList};
 use crate::i18n::{self, bidi_layout_job, contains_arabic};
 use crate::icons;
 use crate::theme::{self, *};
+
+const PINNED_STRIP_MAX: usize = 6;
 
 /// Shared output sink for `capture_demo_screenshots` so `eframe::run_native` can return saved paths.
 #[derive(Debug, Default)]
@@ -37,6 +40,7 @@ pub struct CaptureResultSlot {
 
 struct ActiveSecretAlert {
     banner: SecretShieldBanner,
+    auto_clear_at: Option<Instant>,
     expires_at: Option<Instant>,
 }
 
@@ -56,16 +60,37 @@ enum ClipAction {
     Delete,
 }
 
+/// Layered `Esc` key outcome resolved in priority order:
+/// modal -> non-empty search -> HUD hide / search blur -> no-op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscapeAction {
+    CloseModal,
+    ClearSearch,
+    BlurSearch,
+    HideHud,
+    NoOp,
+}
+
+fn search_input_id() -> Id {
+    Id::unique("aegis_search_input")
+}
+
 pub struct ClipAegisApp {
     vault: Vault,
+    data_dir: Option<PathBuf>,
+    exclusions: ExclusionList,
+    exclusions_modal_open: bool,
+    exclusion_input: String,
+    exclusion_error: Option<ExclusionError>,
     popup_mode: bool,
     filter: ClipFilter,
     search_query: String,
+    focus_search_requested: bool,
+    scroll_to_selected: bool,
     selected_id: Option<String>,
     panic_armed_until: Option<Instant>,
     secret_alert: Option<ActiveSecretAlert>,
     toast: Option<ToastNotice>,
-    excluded_count: u64,
     textures: HashMap<String, TextureHandle>,
     listener_rx: Option<Receiver<WinEvent>>,
     _listener_handle: Option<ListenerHandle>,
@@ -75,10 +100,16 @@ pub struct ClipAegisApp {
 }
 
 impl ClipAegisApp {
-    pub fn new_live(cc: &eframe::CreationContext<'_>, vault: Vault, popup_mode: bool) -> Self {
+    pub fn new_live(
+        cc: &eframe::CreationContext<'_>,
+        vault: Vault,
+        data_dir: PathBuf,
+        popup_mode: bool,
+    ) -> Self {
         theme::configure_fonts(&cc.egui_ctx);
         theme::configure_visuals(&cc.egui_ctx);
 
+        let exclusions = ExclusionList::load_from_dir(&data_dir);
         let selected_id = vault.entries().first().map(|e| e.id.clone());
         let (listener_rx, listener_handle) = match start_listener_thread() {
             Ok((rx, handle)) => (Some(rx), Some(handle)),
@@ -87,14 +118,20 @@ impl ClipAegisApp {
 
         Self {
             vault,
+            data_dir: Some(data_dir),
+            exclusions,
+            exclusions_modal_open: false,
+            exclusion_input: String::new(),
+            exclusion_error: None,
             popup_mode,
             filter: ClipFilter::All,
             search_query: String::new(),
+            focus_search_requested: popup_mode,
+            scroll_to_selected: false,
             selected_id,
             panic_armed_until: None,
             secret_alert: None,
             toast: None,
-            excluded_count: 0,
             textures: HashMap::new(),
             listener_rx,
             _listener_handle: listener_handle,
@@ -117,17 +154,24 @@ impl ClipAegisApp {
 
         Self {
             vault,
+            data_dir: None,
+            exclusions: ExclusionList::default_list(),
+            exclusions_modal_open: false,
+            exclusion_input: String::new(),
+            exclusion_error: None,
             popup_mode: false,
             filter: ClipFilter::All,
             search_query: String::new(),
+            focus_search_requested: false,
+            scroll_to_selected: false,
             selected_id,
             panic_armed_until: None,
             secret_alert: Some(ActiveSecretAlert {
                 banner: demo_secret_banner(),
+                auto_clear_at: None,
                 expires_at: None,
             }),
             toast: None,
-            excluded_count: 3,
             textures: HashMap::new(),
             listener_rx: None,
             _listener_handle: None,
@@ -145,6 +189,53 @@ impl ClipAegisApp {
         let mut cfg = self.vault.config().clone();
         cfg.language_ar = ar;
         let _ = self.vault.update_config(cfg);
+    }
+
+    fn persist_exclusions(&mut self) {
+        if let Some(dir) = &self.data_dir {
+            if let Err(err) = self.exclusions.save_to_dir(dir) {
+                self.show_toast(err, ACCENT_CRIMSON);
+            }
+        }
+    }
+
+    fn try_add_excluded_process(&mut self) {
+        let raw = self.exclusion_input.clone();
+        match self.exclusions.add(&raw) {
+            Ok(added) => {
+                self.exclusion_input.clear();
+                self.exclusion_error = None;
+                self.persist_exclusions();
+                let msg = if self.is_arabic() {
+                    format!("تمت إضافة {added} إلى قائمة الاستبعاد")
+                } else {
+                    format!("Added {added} to excluded processes")
+                };
+                self.show_toast(msg, ACCENT_EMERALD);
+            }
+            Err(err) => {
+                self.exclusion_error = Some(err);
+            }
+        }
+    }
+
+    fn remove_excluded_process(&mut self, name: &str) {
+        if self.exclusions.remove(name) {
+            self.exclusion_error = None;
+            self.persist_exclusions();
+        }
+    }
+
+    fn reset_excluded_defaults(&mut self) {
+        self.exclusions.reset_defaults();
+        self.exclusion_error = None;
+        self.persist_exclusions();
+        let msg = if self.is_arabic() {
+            "تمت استعادة قائمة مديري كلمات المرور الافتراضية".to_owned()
+        } else {
+            "Restored default password-manager exclusions".to_owned()
+        };
+        self.show_toast(msg, ACCENT_CYAN);
     }
 
     fn filtered_entries(&self) -> Vec<ClipEntry> {
@@ -243,6 +334,7 @@ impl ClipAegisApp {
                     if let Some(hwnd) = current_external_foreground_hwnd() {
                         self.last_external_hwnd = Some(hwnd);
                     }
+                    self.focus_search_requested = true;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -258,6 +350,33 @@ impl ClipAegisApp {
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
+    fn raise_secret_alert(
+        &mut self,
+        rule_name: String,
+        masked_preview: String,
+        source_app: String,
+        seq_no: u32,
+        auto_clear_clipboard: bool,
+    ) {
+        let _ = self.vault.record_blocked_secret();
+        let clear_secs = self.vault.config().auto_clear_secrets_secs;
+        let active_auto_clear = auto_clear_clipboard && clear_secs > 0;
+        if active_auto_clear {
+            schedule_secret_auto_clear(seq_no, clear_secs);
+        }
+        let now = Instant::now();
+        self.secret_alert = Some(ActiveSecretAlert {
+            banner: SecretShieldBanner {
+                rule_name,
+                masked_preview,
+                source_app,
+                remaining_secs: clear_secs,
+            },
+            auto_clear_at: active_auto_clear.then(|| now + Duration::from_secs(clear_secs)),
+            expires_at: Some(now + Duration::from_secs(clear_secs.max(8))),
+        });
+    }
+
     fn handle_clipboard_update(&mut self) {
         if self.vault.is_incognito() {
             return;
@@ -271,11 +390,12 @@ impl ClipAegisApp {
         match snapshot {
             ClipboardSnapshot::IgnoredSelfWrite | ClipboardSnapshot::EmptyOrUnsupported => {}
             ClipboardSnapshot::ExcludedByFormat { reason } => {
-                self.excluded_count += 1;
-                self.show_toast(
-                    format!("Excluded password-manager item ({reason}) | 0 Disk Writes"),
-                    ACCENT_EMERALD,
-                );
+                let msg = if self.is_arabic() {
+                    format!("تم استبعاد عنصر مدير كلمات المرور ({reason}) | 0 كتابة على القرص")
+                } else {
+                    format!("Excluded password-manager item ({reason}) | 0 Disk Writes")
+                };
+                self.show_toast(msg, ACCENT_EMERALD);
             }
             ClipboardSnapshot::Text {
                 text,
@@ -285,6 +405,20 @@ impl ClipAegisApp {
                 can_include_history,
                 can_upload_cloud,
             } => {
+                if source_app
+                    .as_deref()
+                    .is_some_and(|app| self.exclusions.matches_process(app))
+                {
+                    let app_name = source_app.as_deref().unwrap_or("Windows");
+                    let msg = if self.is_arabic() {
+                        format!("تم استبعاد التطبيق ({app_name}) | 0 كتابة على القرص")
+                    } else {
+                        format!("Excluded app ({app_name}) | 0 Disk Writes")
+                    };
+                    self.show_toast(msg, ACCENT_EMERALD);
+                    return;
+                }
+
                 let source = source_app.unwrap_or_else(|| "Windows".to_owned());
                 match inspect_clipboard_text(
                     &text,
@@ -294,37 +428,29 @@ impl ClipAegisApp {
                     can_upload_cloud,
                 ) {
                     FirewallDecision::BlockExcludedSource { reason } => {
-                        self.excluded_count += 1;
-                        self.show_toast(
-                            format!("Excluded source ({reason}) | 0 Disk Writes"),
-                            ACCENT_EMERALD,
-                        );
+                        let msg = if self.is_arabic() {
+                            format!("مصدر مستبعد ({reason}) | 0 كتابة على القرص")
+                        } else {
+                            format!("Excluded source ({reason}) | 0 Disk Writes")
+                        };
+                        self.show_toast(msg, ACCENT_EMERALD);
                     }
                     FirewallDecision::BlockSecret {
                         matches,
                         auto_clear_clipboard,
                     } => {
                         // NEVER persist secrets to disk (0 disk writes for secret payload)
-                        let _ = self.vault.record_blocked_secret();
-                        let clear_secs = self.vault.config().auto_clear_secrets_secs;
-                        if auto_clear_clipboard && clear_secs > 0 {
-                            schedule_secret_auto_clear(seq_no, clear_secs);
-                        }
                         let (rule_name, preview) = matches.first().map_or_else(
                             || ("Sensitive Secret".to_owned(), "***".to_owned()),
                             |m| (m.rule_id.clone(), m.masked_preview.clone()),
                         );
-                        self.secret_alert = Some(ActiveSecretAlert {
-                            banner: SecretShieldBanner {
-                                rule_name,
-                                masked_preview: preview,
-                                source_app: source,
-                                remaining_secs: clear_secs,
-                            },
-                            expires_at: Some(
-                                Instant::now() + Duration::from_secs(clear_secs.max(1)),
-                            ),
-                        });
+                        self.raise_secret_alert(
+                            rule_name,
+                            preview,
+                            source,
+                            seq_no,
+                            auto_clear_clipboard,
+                        );
                     }
                     FirewallDecision::Allow { detected_kind_hint } => {
                         let kind = ClipKind::from_hint(detected_kind_hint);
@@ -348,25 +474,32 @@ impl ClipAegisApp {
                 source_app,
                 seq_no,
             } => {
+                if source_app
+                    .as_deref()
+                    .is_some_and(|app| self.exclusions.matches_process(app))
+                {
+                    let app_name = source_app.as_deref().unwrap_or("Windows");
+                    let msg = if self.is_arabic() {
+                        format!("تم استبعاد التطبيق ({app_name}) | 0 كتابة على القرص")
+                    } else {
+                        format!("Excluded app ({app_name}) | 0 Disk Writes")
+                    };
+                    self.show_toast(msg, ACCENT_EMERALD);
+                    return;
+                }
+
                 let source = source_app.unwrap_or_else(|| "SnippingTool.exe".to_owned());
                 let ocr = run_offline_ocr_rgba(width, height, &rgba, self.is_arabic());
                 let secret_hits = scan_secrets(&ocr.text);
                 if !secret_hits.is_empty() {
-                    let _ = self.vault.record_blocked_secret();
-                    let clear_secs = self.vault.config().auto_clear_secrets_secs;
-                    if clear_secs > 0 {
-                        schedule_secret_auto_clear(seq_no, clear_secs);
-                    }
                     let first = &secret_hits[0];
-                    self.secret_alert = Some(ActiveSecretAlert {
-                        banner: SecretShieldBanner {
-                            rule_name: format!("OCR {}", first.rule_id),
-                            masked_preview: first.masked_preview.clone(),
-                            source_app: source,
-                            remaining_secs: clear_secs,
-                        },
-                        expires_at: Some(Instant::now() + Duration::from_secs(clear_secs.max(1))),
-                    });
+                    self.raise_secret_alert(
+                        format!("OCR {}", first.rule_id),
+                        first.masked_preview.clone(),
+                        source,
+                        seq_no,
+                        true,
+                    );
                     return;
                 }
 
@@ -395,23 +528,32 @@ impl ClipAegisApp {
     }
 
     fn handle_hotkey_paste_redacted(&mut self) {
+        let ar = self.is_arabic();
         match read_clipboard_text_for_paste() {
             Ok(Some(raw)) if !raw.is_empty() => {
                 let redacted = sanitize_and_redact(&raw);
                 let target = self.last_external_hwnd;
                 match restore_focus_and_autopaste(target, &redacted) {
-                    Ok(dur) => self.show_toast(
-                        format!("Redacted auto-paste completed in {} ms", dur.as_millis()),
-                        ACCENT_EMERALD,
-                    ),
+                    Ok(dur) => {
+                        let msg = if ar {
+                            format!("تم اللصق المنقّح خلال {} ms", dur.as_millis())
+                        } else {
+                            format!("Redacted auto-paste completed in {} ms", dur.as_millis())
+                        };
+                        self.show_toast(msg, ACCENT_EMERALD);
+                    }
                     Err(err) => self.show_toast(format!("Auto-paste error: {err}"), ACCENT_CRIMSON),
                 }
             }
-            Ok(_) => self.show_toast(
-                "Clipboard has no redaction-eligible text (empty, image, or excluded source)"
-                    .to_owned(),
-                ACCENT_AMBER,
-            ),
+            Ok(_) => {
+                let msg = if ar {
+                    "لا يوجد نص مؤهل للتنقيح في الحافظة حالياً".to_owned()
+                } else {
+                    "Clipboard has no redaction-eligible text (empty, image, or excluded source)"
+                        .to_owned()
+                };
+                self.show_toast(msg, ACCENT_AMBER);
+            }
             Err(err) => self.show_toast(format!("Clipboard read failed: {err}"), ACCENT_CRIMSON),
         }
     }
@@ -423,28 +565,31 @@ impl ClipAegisApp {
         if advance_panic_hotkey_arm(&mut self.panic_armed_until, now) {
             self.execute_panic_wipe();
         } else {
-            self.show_toast(
-                "Press Ctrl+Alt+Backspace again within 2 s to WIPE".to_owned(),
-                ACCENT_CRIMSON,
-            );
+            let msg = if self.is_arabic() {
+                "اضغط Ctrl+Alt+Backspace مرة أخرى خلال ثانيتين للمسح الطارئ".to_owned()
+            } else {
+                "Press Ctrl+Alt+Backspace again within 2 s to WIPE".to_owned()
+            };
+            self.show_toast(msg, ACCENT_CRIMSON);
         }
     }
 
     fn execute_panic_wipe(&mut self) {
         self.panic_armed_until = None;
+        let ar = self.is_arabic();
         match self.vault.panic_wipe() {
             Ok(dur) => {
                 let _ = clear_clipboard_now();
                 self.textures.clear();
                 self.selected_id = None;
                 self.secret_alert = None;
-                self.show_toast(
-                    format!(
-                        "Panic Wipe completed in {:.2} ms | Key & Vault destroyed",
-                        dur.as_secs_f64() * 1000.0
-                    ),
-                    ACCENT_CRIMSON,
-                );
+                let ms = dur.as_secs_f64() * 1000.0;
+                let msg = if ar {
+                    format!("اكتمل المسح الطارئ خلال {ms:.2} ms | تم إتلاف المفتاح والخزنة")
+                } else {
+                    format!("Panic Wipe completed in {ms:.2} ms | Key & Vault destroyed")
+                };
+                self.show_toast(msg, ACCENT_CRIMSON);
             }
             Err(err) => self.show_toast(format!("Panic Wipe failed: {err}"), ACCENT_CRIMSON),
         }
@@ -459,12 +604,18 @@ impl ClipAegisApp {
     }
 
     fn execute_clip_action(&mut self, entry: &ClipEntry, action: ClipAction) {
+        let ar = self.is_arabic();
         match action {
             ClipAction::AutoPaste => {
                 let text = entry.text.clone();
                 match restore_focus_and_autopaste(self.last_external_hwnd, &text) {
                     Ok(d) => {
-                        self.show_toast(format!("Pasted in {} ms", d.as_millis()), ACCENT_CYAN)
+                        let msg = if ar {
+                            format!("تم اللصق خلال {} ms", d.as_millis())
+                        } else {
+                            format!("Pasted in {} ms", d.as_millis())
+                        };
+                        self.show_toast(msg, ACCENT_CYAN);
                     }
                     Err(e) => self.show_toast(format!("Paste failed: {e}"), ACCENT_CRIMSON),
                 }
@@ -472,20 +623,28 @@ impl ClipAegisApp {
             ClipAction::PasteClean => {
                 let cleaned = clean_tracking_urls(&entry.text);
                 match restore_focus_and_autopaste(self.last_external_hwnd, &cleaned) {
-                    Ok(d) => self.show_toast(
-                        format!("Clean URL pasted in {} ms", d.as_millis()),
-                        ACCENT_EMERALD,
-                    ),
+                    Ok(d) => {
+                        let msg = if ar {
+                            format!("تم لصق الرابط النظيف خلال {} ms", d.as_millis())
+                        } else {
+                            format!("Clean URL pasted in {} ms", d.as_millis())
+                        };
+                        self.show_toast(msg, ACCENT_EMERALD);
+                    }
                     Err(e) => self.show_toast(format!("Paste clean failed: {e}"), ACCENT_CRIMSON),
                 }
             }
             ClipAction::PasteRedacted => {
                 let redacted = sanitize_and_redact(&entry.text);
                 match restore_focus_and_autopaste(self.last_external_hwnd, &redacted) {
-                    Ok(d) => self.show_toast(
-                        format!("AI-Safe Redacted pasted in {} ms", d.as_millis()),
-                        ACCENT_EMERALD,
-                    ),
+                    Ok(d) => {
+                        let msg = if ar {
+                            format!("تم اللصق المنقّح خلال {} ms", d.as_millis())
+                        } else {
+                            format!("AI-Safe Redacted pasted in {} ms", d.as_millis())
+                        };
+                        self.show_toast(msg, ACCENT_EMERALD);
+                    }
                     Err(e) => {
                         self.show_toast(format!("Paste redacted failed: {e}"), ACCENT_CRIMSON);
                     }
@@ -493,10 +652,11 @@ impl ClipAegisApp {
             }
             ClipAction::TogglePin => {
                 if let Ok(pinned) = self.vault.toggle_pin(&entry.id) {
-                    let msg = if pinned {
-                        "Clip pinned (protected from eviction)".to_owned()
-                    } else {
-                        "Clip unpinned".to_owned()
+                    let msg = match (ar, pinned) {
+                        (true, true) => "تم تثبيت العنصر (محمي من الحذف التلقائي)".to_owned(),
+                        (true, false) => "تم إلغاء التثبيت".to_owned(),
+                        (false, true) => "Clip pinned (protected from eviction)".to_owned(),
+                        (false, false) => "Clip unpinned".to_owned(),
                     };
                     self.show_toast(msg, ACCENT_CYAN);
                 }
@@ -504,7 +664,14 @@ impl ClipAegisApp {
             ClipAction::CopyOcr => {
                 let ocr_text = entry.ocr_text.clone().unwrap_or_else(|| entry.text.clone());
                 match write_clipboard_text(&ocr_text, true, false) {
-                    Ok(_) => self.show_toast("Copied extracted OCR text".to_owned(), ACCENT_VIOLET),
+                    Ok(_) => {
+                        let msg = if ar {
+                            "تم نسخ النص المستخرج من الصورة".to_owned()
+                        } else {
+                            "Copied extracted OCR text".to_owned()
+                        };
+                        self.show_toast(msg, ACCENT_VIOLET);
+                    }
                     Err(e) => self.show_toast(format!("Copy OCR failed: {e}"), ACCENT_CRIMSON),
                 }
             }
@@ -512,10 +679,12 @@ impl ClipAegisApp {
                 self.textures.remove(&entry.id);
                 if self.vault.delete_entry(&entry.id).unwrap_or(false) {
                     self.selected_id = self.vault.entries().first().map(|e| e.id.clone());
-                    self.show_toast(
-                        "Clip permanently removed from vault".to_owned(),
-                        ACCENT_AMBER,
-                    );
+                    let msg = if ar {
+                        "تم حذف العنصر نهائياً من الخزنة".to_owned()
+                    } else {
+                        "Clip permanently removed from vault".to_owned()
+                    };
+                    self.show_toast(msg, ACCENT_AMBER);
                 }
             }
         }
@@ -526,20 +695,102 @@ impl ClipAegisApp {
             return;
         }
 
-        let text_editing = ctx.egui_wants_keyboard_input();
+        // Safety panic chord always stays active even if a modal is open
+        let ctrl_alt_bksp = ctx.input(|i| is_non_repeat_panic_chord(&i.events));
+        if ctrl_alt_bksp {
+            self.handle_panic_hotkey_press();
+            return;
+        }
 
-        // Global-in-window shortcuts that work even while search is focused
-        let ctrl_i = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::I));
-        if ctrl_i {
+        let search_id = search_input_id();
+        let search_focused = ctx.memory(|m| m.has_focus(search_id));
+
+        // Layered Esc handling: Close modal -> Clear search -> Hide HUD / Blur search
+        if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            match resolve_escape_action(
+                self.exclusions_modal_open,
+                !self.search_query.is_empty(),
+                search_focused,
+                self.popup_mode,
+            ) {
+                EscapeAction::CloseModal => {
+                    self.exclusions_modal_open = false;
+                    self.exclusion_error = None;
+                }
+                EscapeAction::ClearSearch => {
+                    self.search_query.clear();
+                }
+                EscapeAction::BlurSearch => {
+                    ctx.memory_mut(|m| m.surrender_focus(search_id));
+                }
+                EscapeAction::HideHud => {
+                    ctx.memory_mut(|m| m.surrender_focus(search_id));
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                }
+                EscapeAction::NoOp => {}
+            }
+            return;
+        }
+
+        // Do not let vault shortcuts fire behind an open modal
+        if self.exclusions_modal_open {
+            return;
+        }
+
+        // Ctrl+F focuses the vault search box
+        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F))
+        {
+            ctx.memory_mut(|m| m.request_focus(search_id));
+            return;
+        }
+
+        // Tab toggles focus between search input and keyboard-only list navigation (1..9 / P / Del)
+        if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
+        {
+            if search_focused {
+                ctx.memory_mut(|m| m.surrender_focus(search_id));
+            } else {
+                ctx.memory_mut(|m| m.request_focus(search_id));
+            }
+            return;
+        }
+
+        // Ctrl+I toggles Incognito Pause mode
+        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::I))
+        {
             let next = !self.vault.is_incognito();
             let _ = self.vault.set_incognito(next);
             return;
         }
 
-        let ctrl_alt_bksp = ctx.input(|i| is_non_repeat_panic_chord(&i.events));
-        if ctrl_alt_bksp {
-            self.handle_panic_hotkey_press();
-            return;
+        // Ctrl+1..6 instant paste from Pinned Clips strip
+        let pinned_keys = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+        ];
+        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift) {
+            for (slot, key) in pinned_keys.iter().enumerate() {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, *key)) {
+                    let target = pinned_strip_entries(self.vault.entries(), PINNED_STRIP_MAX)
+                        .get(slot)
+                        .copied()
+                        .cloned();
+                    if let Some(entry) = target {
+                        self.selected_id = Some(entry.id.clone());
+                        self.execute_clip_action(&entry, ClipAction::AutoPaste);
+                    }
+                    return;
+                }
+            }
         }
 
         let selected_idx = self
@@ -548,47 +799,53 @@ impl ClipAegisApp {
             .and_then(|id| filtered.iter().position(|e| &e.id == id))
             .unwrap_or(0);
 
-        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !filtered.is_empty() {
-            let next = (selected_idx + 1).min(filtered.len() - 1);
-            self.selected_id = Some(filtered[next].id.clone());
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            if let Some(next) = resolve_navigation_index(selected_idx, filtered.len(), 1) {
+                self.selected_id = Some(filtered[next].id.clone());
+                self.scroll_to_selected = true;
+            }
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::ArrowUp)) && !filtered.is_empty() {
-            let prev = selected_idx.saturating_sub(1);
-            self.selected_id = Some(filtered[prev].id.clone());
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            if let Some(prev) = resolve_navigation_index(selected_idx, filtered.len(), -1) {
+                self.selected_id = Some(filtered[prev].id.clone());
+                self.scroll_to_selected = true;
+            }
             return;
         }
 
         let selected_entry = filtered.get(selected_idx).cloned();
 
-        let ctrl_r = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::R));
-        if ctrl_r {
+        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::R))
+        {
             if let Some(entry) = &selected_entry {
                 self.execute_clip_action(entry, ClipAction::PasteRedacted);
             }
             return;
         }
 
-        let shift_enter = ctx.input(|i| i.modifiers.shift && i.key_pressed(Key::Enter));
-        if shift_enter {
+        if ctx.input(|i| i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter))
+        {
             if let Some(entry) = &selected_entry {
                 self.execute_clip_action(entry, ClipAction::PasteClean);
             }
             return;
         }
 
-        if ctx.input(|i| !i.modifiers.any() && i.key_pressed(Key::Enter)) {
+        if ctx.input(|i| !i.modifiers.any())
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+        {
             if let Some(entry) = &selected_entry {
                 self.execute_clip_action(entry, ClipAction::AutoPaste);
             }
             return;
         }
 
-        if text_editing {
-            return;
-        }
+        let text_editing = search_focused || ctx.egui_wants_keyboard_input();
 
-        // Quick-paste 1..9
+        // Quick-paste 1..9 when search input is not focused
         let digit_keys = [
             Key::Num1,
             Key::Num2,
@@ -600,14 +857,24 @@ impl ClipAegisApp {
             Key::Num8,
             Key::Num9,
         ];
-        for (idx, key) in digit_keys.iter().enumerate() {
-            if ctx.input(|i| !i.modifiers.any() && i.key_pressed(*key)) {
-                if let Some(entry) = filtered.get(idx).cloned() {
+        for key in digit_keys {
+            if ctx.input(|i| !i.modifiers.any() && i.key_pressed(key)) {
+                if let Some(slot) = resolve_quick_paste_slot(
+                    key,
+                    text_editing,
+                    self.exclusions_modal_open,
+                    filtered.len(),
+                ) {
+                    let entry = filtered[slot].clone();
                     self.selected_id = Some(entry.id.clone());
                     self.execute_clip_action(&entry, ClipAction::AutoPaste);
+                    return;
                 }
-                return;
             }
+        }
+
+        if text_editing {
+            return;
         }
 
         if let Some(entry) = &selected_entry {
@@ -666,8 +933,10 @@ impl ClipAegisApp {
         self.filter = scene.filter;
         self.search_query = scene.search_query.to_owned();
         self.selected_id = Some(target_id);
+        self.exclusions_modal_open = false;
         self.secret_alert = Some(ActiveSecretAlert {
             banner: demo_secret_banner(),
+            auto_clear_at: None,
             expires_at: None,
         });
     }
@@ -689,6 +958,7 @@ impl ClipAegisApp {
         let panic_armed = self
             .panic_armed_until
             .is_some_and(|until| Instant::now() < until);
+        let mut trigger_live_redact_paste = false;
 
         egui::Panel::top("aegis_top_header")
             .frame(
@@ -714,7 +984,7 @@ impl ClipAegisApp {
                             );
                             render_pill_badge(
                                 ui,
-                                "v1.0.0",
+                                concat!("v", env!("CARGO_PKG_VERSION")),
                                 ACCENT_CYAN_SOFT,
                                 ACCENT_CYAN,
                                 ACCENT_CYAN,
@@ -787,11 +1057,14 @@ impl ClipAegisApp {
                             } else {
                                 self.panic_armed_until =
                                     Some(Instant::now() + Duration::from_secs(5));
-                                self.show_toast(
+                                let msg = if ar {
+                                    "المسح الطارئ جاهز — انقر مرة أخرى خلال 5 ثوانٍ لإتلاف الخزنة والمفتاح"
+                                        .to_owned()
+                                } else {
                                     "Panic Wipe ARMED — click again within 5s to destroy vault & key"
-                                        .to_owned(),
-                                    ACCENT_CRIMSON,
-                                );
+                                        .to_owned()
+                                };
+                                self.show_toast(msg, ACCENT_CRIMSON);
                             }
                         }
 
@@ -838,8 +1111,7 @@ impl ClipAegisApp {
                             let _ = self.vault.set_incognito(!incognito);
                         }
 
-                        // Blocked Secrets Shield Counter pill (numbers & labels isolated for BiDi!)
-                        // Note: inside right_to_left header, widgets added first appear on the right.
+                        // Blocked Secrets Shield Counter pill (BiDi-isolated digits & Arabic)
                         Frame::new()
                             .fill(ACCENT_AMBER_SOFT)
                             .stroke(Stroke::new(1.0, Color32::from_rgb(0x92, 0x5E, 0x0A)))
@@ -848,27 +1120,57 @@ impl ClipAegisApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
-                                    ui.label(
-                                        RichText::new(s.zero_disk_label)
-                                            .size(11.5)
-                                            .color(ACCENT_EMERALD),
-                                    );
-                                    ui.label(
-                                        RichText::new("|").size(11.0).color(TEXT_MUTED),
-                                    );
-                                    ui.label(
-                                        RichText::new(s.blocked_label)
-                                            .size(11.5)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.label(
-                                        RichText::new(blocked_count.to_string())
-                                            .size(12.0)
-                                            .strong()
-                                            .color(ACCENT_AMBER),
-                                    );
-                                    let r = icons::icon_slot(ui, 14.0);
-                                    icons::draw_warning_icon(ui.painter(), r, ACCENT_AMBER);
+                                    if ar {
+                                        ui.label(
+                                            RichText::new(s.zero_disk_unit)
+                                                .size(11.5)
+                                                .color(ACCENT_EMERALD),
+                                        );
+                                        ui.label(
+                                            RichText::new("0")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(ACCENT_EMERALD),
+                                        );
+                                        ui.label(
+                                            RichText::new("|").size(11.0).color(TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new(s.blocked_label)
+                                                .size(11.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(blocked_count.to_string())
+                                                .size(12.0)
+                                                .strong()
+                                                .color(ACCENT_AMBER),
+                                        );
+                                        let r = icons::icon_slot(ui, 14.0);
+                                        icons::draw_warning_icon(ui.painter(), r, ACCENT_AMBER);
+                                    } else {
+                                        let r = icons::icon_slot(ui, 14.0);
+                                        icons::draw_warning_icon(ui.painter(), r, ACCENT_AMBER);
+                                        ui.label(
+                                            RichText::new(blocked_count.to_string())
+                                                .size(12.0)
+                                                .strong()
+                                                .color(ACCENT_AMBER),
+                                        );
+                                        ui.label(
+                                            RichText::new(s.blocked_label)
+                                                .size(11.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new("|").size(11.0).color(TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new(s.zero_disk_label)
+                                                .size(11.5)
+                                                .color(ACCENT_EMERALD),
+                                        );
+                                    }
                                 });
                             });
 
@@ -881,28 +1183,32 @@ impl ClipAegisApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
+                                    let r = icons::icon_slot(ui, 14.0);
+                                    icons::draw_lock_icon(ui.painter(), r, ACCENT_EMERALD);
                                     ui.label(
                                         RichText::new("DPAPI + AES-256-GCM")
                                             .size(11.5)
                                             .strong()
                                             .color(ACCENT_EMERALD),
                                     );
-                                    let r = icons::icon_slot(ui, 14.0);
-                                    icons::draw_lock_icon(ui.painter(), r, ACCENT_EMERALD);
                                 });
                             });
                     });
                 });
 
-                // Active Secret-Shield Alert Banner (if triggered or in demo)
+                // C2: "Secret Blocked!" Live Toast & Quick-Sanitize Action Banner
                 if let Some(alert) = &self.secret_alert {
-                    let secs = match alert.expires_at {
+                    let secs = match alert.auto_clear_at {
                         Some(exp) => exp.saturating_duration_since(Instant::now()).as_secs(),
                         None => alert.banner.remaining_secs,
                     };
+                    let rule_text = truncate_badge(&alert.banner.rule_name, 26);
+                    let preview_text = truncate_badge(&alert.banner.masked_preview, 18);
+                    let source_text = truncate_badge(&alert.banner.source_app, 22);
+
                     ui.add_space(7.0);
                     Frame::new()
-                        .fill(Color32::from_rgb(0x2A, 0x1B, 0x0B))
+                        .fill(Color32::from_rgb(0x28, 0x18, 0x12))
                         .stroke(Stroke::new(1.0, ACCENT_AMBER))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(10, 6))
@@ -912,52 +1218,101 @@ impl ClipAegisApp {
                                 let r = icons::icon_slot(ui, 15.0);
                                 icons::draw_warning_icon(ui.painter(), r, ACCENT_AMBER);
                                 ui.label(
-                                    RichText::new(s.secret_shield_prefix)
+                                    RichText::new(s.secret_blocked_title)
                                         .size(12.0)
                                         .strong()
-                                        .color(ACCENT_AMBER),
+                                        .color(Color32::from_rgb(0xFD, 0xBA, 0x74)),
                                 );
                                 render_pill_badge(
                                     ui,
-                                    &alert.banner.rule_name,
+                                    &rule_text,
                                     ACCENT_CRIMSON_SOFT,
                                     ACCENT_CRIMSON,
                                     Color32::from_rgb(0xFC, 0xA5, 0xA5),
                                 );
                                 render_pill_badge(
                                     ui,
-                                    &alert.banner.masked_preview,
+                                    &preview_text,
                                     SURFACE_ELEVATED,
                                     BORDER_SUBTLE,
                                     TEXT_PRIMARY,
                                 );
                                 render_pill_badge(
                                     ui,
-                                    &alert.banner.source_app,
+                                    &source_text,
                                     SURFACE_ELEVATED,
                                     BORDER_SUBTLE,
                                     ACCENT_CYAN,
                                 );
-                                render_pill_badge(
-                                    ui,
-                                    "0 Disk Writes",
-                                    ACCENT_EMERALD_SOFT,
-                                    ACCENT_EMERALD,
-                                    ACCENT_EMERALD,
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ar {
+                                    render_bidi_pill_badge(
+                                        ui,
+                                        &["0", s.zero_disk_unit],
+                                        true,
+                                        ACCENT_EMERALD_SOFT,
+                                        ACCENT_EMERALD,
+                                        ACCENT_EMERALD,
+                                    );
+                                } else {
                                     render_pill_badge(
                                         ui,
-                                        &format!("{secs}s"),
-                                        ACCENT_AMBER_SOFT,
-                                        ACCENT_AMBER,
-                                        ACCENT_AMBER,
+                                        s.zero_disk_label,
+                                        ACCENT_EMERALD_SOFT,
+                                        ACCENT_EMERALD,
+                                        ACCENT_EMERALD,
                                     );
-                                    ui.label(
-                                        RichText::new(s.auto_clear_prefix)
-                                            .size(11.5)
-                                            .color(TEXT_SECONDARY),
-                                    );
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                                    // 1-click live clipboard redact-and-paste action
+                                    if render_icon_action_pill(
+                                        ui,
+                                        ACCENT_EMERALD_SOFT,
+                                        ACCENT_EMERALD,
+                                        ACCENT_EMERALD,
+                                        s.btn_paste_redacted,
+                                        Some("Ctrl+Shift+R"),
+                                        |p, r| {
+                                            icons::draw_aegis_shield(
+                                                p,
+                                                r,
+                                                ACCENT_EMERALD,
+                                                TEXT_PRIMARY,
+                                            )
+                                        },
+                                    ) {
+                                        trigger_live_redact_paste = true;
+                                    }
+
+                                    if ar {
+                                        ui.label(
+                                            RichText::new(s.auto_clear_prefix)
+                                                .size(11.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        render_pill_badge(
+                                            ui,
+                                            &format!("{secs}s"),
+                                            ACCENT_AMBER_SOFT,
+                                            ACCENT_AMBER,
+                                            ACCENT_AMBER,
+                                        );
+                                    } else {
+                                        render_pill_badge(
+                                            ui,
+                                            &format!("{secs}s"),
+                                            ACCENT_AMBER_SOFT,
+                                            ACCENT_AMBER,
+                                            ACCENT_AMBER,
+                                        );
+                                        ui.label(
+                                            RichText::new(s.auto_clear_prefix)
+                                                .size(11.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    }
                                 });
                             });
                         });
@@ -975,21 +1330,31 @@ impl ClipAegisApp {
                             ui.horizontal(|ui| {
                                 let r = icons::icon_slot(ui, 14.0);
                                 icons::draw_check_icon(ui.painter(), r, toast.accent);
-                                ui.label(
-                                    RichText::new(&toast.message)
-                                        .size(12.0)
-                                        .color(TEXT_PRIMARY),
+                                let job = bidi_layout_job(
+                                    &toast.message,
+                                    FontId::proportional(12.0),
+                                    TEXT_PRIMARY,
+                                    ui.available_width().max(220.0),
+                                    ar && contains_arabic(&toast.message),
                                 );
+                                ui.label(job);
                             });
                         });
                 }
             });
+
+        if trigger_live_redact_paste {
+            self.handle_hotkey_paste_redacted();
+        }
     }
 
-    fn render_bottom_shortcut_bar(&self, ui: &mut Ui) {
+    fn render_bottom_shortcut_bar(&mut self, ui: &mut Ui) {
         let ar = self.is_arabic();
         let s = i18n::strings(ar);
         let rules_count = detector_catalog().len();
+        let excluded_len = self.exclusions.len();
+        let modal_open = self.exclusions_modal_open;
+        let mut toggle_exclusions = false;
 
         egui::Panel::bottom("aegis_shortcut_bar")
             .frame(
@@ -1005,50 +1370,399 @@ impl ClipAegisApp {
                     render_shortcut_hint(ui, "Enter", s.shortcut_paste);
                     render_shortcut_hint(ui, "Shift+Enter", s.shortcut_clean);
                     render_shortcut_hint(ui, "Ctrl+R", s.shortcut_redact);
-                    render_shortcut_hint(ui, "P", s.shortcut_pin);
-                    render_shortcut_hint(ui, "O", s.shortcut_ocr);
-                    render_shortcut_hint(ui, "Del", s.shortcut_del);
+                    if self.popup_mode {
+                        render_shortcut_hint(ui, "Tab", s.shortcut_search);
+                        render_shortcut_hint(ui, "Esc", s.shortcut_esc);
+                    } else {
+                        render_shortcut_hint(ui, "P", s.shortcut_pin);
+                        render_shortcut_hint(ui, "O", s.shortcut_ocr);
+                        render_shortcut_hint(ui, "Del", s.shortcut_del);
+                        render_shortcut_hint(ui, "Tab", s.shortcut_search);
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        render_pill_badge(
-                            ui,
-                            "MCP Redacted",
-                            ACCENT_CYAN_SOFT,
-                            ACCENT_CYAN,
-                            ACCENT_CYAN,
-                        );
-                        render_pill_badge(
-                            ui,
-                            &format!("{rules_count}+ Rules"),
-                            ACCENT_EMERALD_SOFT,
-                            ACCENT_EMERALD,
-                            ACCENT_EMERALD,
-                        );
-                        if self.excluded_count > 0 {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        if ar {
+                            render_bidi_pill_badge(
+                                ui,
+                                &["MCP", s.footer_mcp_label],
+                                true,
+                                ACCENT_CYAN_SOFT,
+                                ACCENT_CYAN,
+                                ACCENT_CYAN,
+                            );
+                            let rules_num = rules_count.to_string();
+                            render_bidi_pill_badge(
+                                ui,
+                                &[&rules_num, s.footer_rules_label],
+                                true,
+                                ACCENT_EMERALD_SOFT,
+                                ACCENT_EMERALD,
+                                ACCENT_EMERALD,
+                            );
+                        } else {
                             render_pill_badge(
                                 ui,
-                                &format!("{} Excluded", self.excluded_count),
-                                SURFACE_ELEVATED,
-                                BORDER_SUBTLE,
-                                TEXT_SECONDARY,
+                                i18n::format_mcp_pill(false),
+                                ACCENT_CYAN_SOFT,
+                                ACCENT_CYAN,
+                                ACCENT_CYAN,
                             );
+                            render_pill_badge(
+                                ui,
+                                &i18n::format_rules_pill(rules_count, false),
+                                ACCENT_EMERALD_SOFT,
+                                ACCENT_EMERALD,
+                                ACCENT_EMERALD,
+                            );
+                        }
+
+                        // C3: Interactive Excluded Apps & Password Managers trigger pill
+                        let (ex_fill, ex_border, ex_fg) = if modal_open {
+                            (ACCENT_CYAN_SOFT, ACCENT_CYAN, TEXT_PRIMARY)
+                        } else {
+                            (SURFACE_ELEVATED, BORDER_SUBTLE, TEXT_SECONDARY)
+                        };
+                        let ex_resp = if ar {
+                            let ex_num = excluded_len.to_string();
+                            render_interactive_bidi_pill(
+                                ui,
+                                &[&ex_num, s.footer_excluded_label],
+                                true,
+                                ex_fill,
+                                ex_border,
+                                ex_fg,
+                            )
+                        } else {
+                            let ex_text = i18n::format_excluded_pill(excluded_len, false);
+                            render_interactive_bidi_pill(
+                                ui,
+                                &[&ex_text],
+                                false,
+                                ex_fill,
+                                ex_border,
+                                ex_fg,
+                            )
+                        }
+                        .on_hover_text(s.exclusions_footer_tooltip);
+
+                        if ex_resp.clicked() {
+                            toggle_exclusions = true;
                         }
                     });
                 });
             });
+
+        if toggle_exclusions {
+            self.exclusions_modal_open = !self.exclusions_modal_open;
+            self.exclusion_error = None;
+        }
+    }
+
+    fn render_exclusions_modal(&mut self, ctx: &egui::Context) {
+        if !self.exclusions_modal_open {
+            return;
+        }
+
+        let ar = self.is_arabic();
+        let s = i18n::strings(ar);
+        let modal_w = (ctx.content_rect().width() - 48.0).clamp(360.0, 520.0);
+
+        let mut close_requested = false;
+        let mut add_requested = false;
+        let mut remove_target: Option<String> = None;
+        let mut reset_requested = false;
+
+        let modal_resp = egui::Modal::new(Id::unique("aegis_exclusions_modal"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(0x04, 0x07, 0x0D, 180))
+            .frame(
+                Frame::new()
+                    .fill(SURFACE_SLATE)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+
+                // Modal header
+                ui.horizontal(|ui| {
+                    let r = icons::icon_slot(ui, 18.0);
+                    icons::draw_aegis_shield(ui.painter(), r, ACCENT_CYAN, ACCENT_EMERALD);
+                    ui.label(
+                        RichText::new(s.exclusions_title)
+                            .size(15.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    render_pill_badge(
+                        ui,
+                        &self.exclusions.len().to_string(),
+                        ACCENT_CYAN_SOFT,
+                        ACCENT_CYAN,
+                        ACCENT_CYAN,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new(RichText::new("X").size(11.5).color(TEXT_SECONDARY))
+                                    .fill(SURFACE_ELEVATED)
+                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            close_requested = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                let sub_job = bidi_layout_job(
+                    s.exclusions_subtitle,
+                    FontId::proportional(12.0),
+                    TEXT_SECONDARY,
+                    modal_w,
+                    ar,
+                );
+                ui.label(sub_job);
+
+                ui.add_space(10.0);
+
+                // Add executable filename row
+                ui.horizontal(|ui| {
+                    let input_w = (modal_w - 86.0).max(180.0);
+                    let input_resp = ui.add(
+                        TextEdit::singleline(&mut self.exclusion_input)
+                            .id(Id::unique("aegis_exclusion_input"))
+                            .hint_text(s.exclusions_input_hint)
+                            .desired_width(input_w),
+                    );
+                    if input_resp.changed() {
+                        self.exclusion_error = None;
+                    }
+                    if input_resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                        add_requested = true;
+                        input_resp.request_focus();
+                    }
+
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(s.exclusions_btn_add)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .fill(ACCENT_CYAN_SOFT)
+                            .stroke(Stroke::new(1.0, ACCENT_CYAN))
+                            .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                    {
+                        add_requested = true;
+                    }
+                });
+
+                if let Some(err) = self.exclusion_error {
+                    ui.add_space(4.0);
+                    let err_text = match err {
+                        ExclusionError::Empty => s.exclusions_err_empty,
+                        ExclusionError::NotAscii => s.exclusions_err_non_ascii,
+                        ExclusionError::InvalidChars | ExclusionError::InvalidFilename => {
+                            s.exclusions_err_invalid
+                        }
+                        ExclusionError::TooLong => s.exclusions_err_too_long,
+                        ExclusionError::Duplicate => s.exclusions_err_duplicate,
+                    };
+                    let err_job = bidi_layout_job(
+                        err_text,
+                        FontId::proportional(11.5),
+                        ACCENT_CRIMSON,
+                        modal_w,
+                        ar,
+                    );
+                    ui.label(err_job);
+                }
+
+                ui.add_space(10.0);
+
+                // Removable chips list
+                Frame::new()
+                    .fill(BG_OBSIDIAN)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ScrollArea::vertical()
+                            .id_salt("exclusions_chips_scroll")
+                            .max_height(210.0)
+                            .show(ui, |ui| {
+                                if self.exclusions.is_empty() {
+                                    let empty_job = bidi_layout_job(
+                                        s.exclusions_empty,
+                                        FontId::proportional(12.0),
+                                        TEXT_MUTED,
+                                        (modal_w - 24.0).max(200.0),
+                                        ar,
+                                    );
+                                    ui.label(empty_job);
+                                } else {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(7.0, 7.0);
+                                        for proc_name in self.exclusions.processes() {
+                                            let builtin = is_builtin_excluded_process(proc_name);
+                                            Frame::new()
+                                                .fill(SURFACE_ELEVATED)
+                                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                                .corner_radius(CornerRadius::same(7))
+                                                .inner_margin(Margin::symmetric(8, 4))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        ui.label(
+                                                            RichText::new(proc_name.as_str())
+                                                                .monospace()
+                                                                .size(12.0)
+                                                                .color(TEXT_PRIMARY),
+                                                        );
+                                                        if builtin {
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    s.exclusions_builtin_badge,
+                                                                )
+                                                                .size(10.0)
+                                                                .color(TEXT_MUTED),
+                                                            );
+                                                        }
+                                                        let rm = ui.add(
+                                                            Button::new(
+                                                                RichText::new("x")
+                                                                    .size(11.0)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(
+                                                                        0xFC, 0xA5, 0xA5,
+                                                                    )),
+                                                            )
+                                                            .fill(ACCENT_CRIMSON_SOFT)
+                                                            .stroke(Stroke::new(
+                                                                1.0,
+                                                                Color32::from_rgb(0x6E, 0x26, 0x2F),
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(4))
+                                                            .min_size(Vec2::new(18.0, 18.0)),
+                                                        );
+                                                        if rm.clicked() {
+                                                            remove_target = Some(proc_name.clone());
+                                                        }
+                                                    });
+                                                });
+                                        }
+                                    });
+                                }
+                            });
+                    });
+
+                ui.add_space(10.0);
+
+                // Quiet OS clipboard exclusion formats note
+                Frame::new()
+                    .fill(SURFACE_ELEVATED)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let r = icons::icon_slot(ui, 14.0);
+                            icons::draw_lock_icon(ui.painter(), r, ACCENT_EMERALD);
+                            let note_job = bidi_layout_job(
+                                s.exclusions_os_note,
+                                FontId::proportional(11.5),
+                                TEXT_SECONDARY,
+                                (modal_w - 46.0).max(220.0),
+                                ar,
+                            );
+                            ui.label(note_job);
+                        });
+                    });
+
+                ui.add_space(12.0);
+
+                // Modal footer actions
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(s.exclusions_btn_reset)
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .fill(SURFACE_ELEVATED)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                    {
+                        reset_requested = true;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(s.exclusions_btn_done)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .fill(ACCENT_CYAN_SOFT)
+                                .stroke(Stroke::new(1.0, ACCENT_CYAN))
+                                .corner_radius(CornerRadius::same(7)),
+                            )
+                            .clicked()
+                        {
+                            close_requested = true;
+                        }
+                    });
+                });
+            });
+
+        if add_requested {
+            self.try_add_excluded_process();
+        }
+        if let Some(target) = remove_target {
+            self.remove_excluded_process(&target);
+        }
+        if reset_requested {
+            self.reset_excluded_defaults();
+        }
+        if modal_resp.should_close() || close_requested {
+            self.exclusions_modal_open = false;
+            self.exclusion_error = None;
+        }
     }
 
     fn render_search_and_filters(&mut self, ui: &mut Ui) {
         let ar = self.is_arabic();
         let s = i18n::strings(ar);
         let (all_c, pin_c, code_c, link_c, ocr_c) = self.filter_counts();
+        let search_id = search_input_id();
+
+        if self.focus_search_requested {
+            self.focus_search_requested = false;
+            ui.ctx().memory_mut(|m| m.request_focus(search_id));
+        }
+        let search_focused = ui.ctx().memory(|m| m.has_focus(search_id));
 
         // Search box with crisp vector magnifying glass
         Frame::new()
             .fill(Color32::from_rgb(0x0B, 0x12, 0x20))
             .stroke(Stroke::new(
                 1.0,
-                if self.search_query.is_empty() {
+                if self.search_query.is_empty() && !search_focused {
                     BORDER_SUBTLE
                 } else {
                     ACCENT_CYAN
@@ -1060,17 +1774,23 @@ impl ClipAegisApp {
                 ui.horizontal(|ui| {
                     let r = icons::icon_slot(ui, 16.0);
                     icons::draw_search_icon(ui.painter(), r, ACCENT_CYAN);
+                    let input_w = if self.search_query.is_empty() {
+                        (ui.available_width() - 8.0).max(120.0)
+                    } else {
+                        (ui.available_width() - 68.0).max(120.0)
+                    };
                     ui.add(
                         TextEdit::singleline(&mut self.search_query)
+                            .id(search_id)
                             .frame(Frame::NONE)
                             .hint_text(s.search_hint)
-                            .desired_width(ui.available_width() - 62.0),
+                            .desired_width(input_w),
                     );
                     if !self.search_query.is_empty()
                         && ui
                             .add(
                                 Button::new(
-                                    RichText::new("Clear").size(11.0).color(TEXT_SECONDARY),
+                                    RichText::new(s.btn_clear).size(11.0).color(TEXT_SECONDARY),
                                 )
                                 .fill(SURFACE_ELEVATED)
                                 .corner_radius(CornerRadius::same(5)),
@@ -1136,6 +1856,146 @@ impl ClipAegisApp {
         });
     }
 
+    /// C4: Compact Pinned Clips quick-access strip right above the clip feed.
+    fn render_pinned_strip(&mut self, ui: &mut Ui) {
+        let total_pinned = self.vault.entries().iter().filter(|e| e.pinned).count();
+        if total_pinned == 0 {
+            return;
+        }
+
+        let pinned: Vec<ClipEntry> = pinned_strip_entries(self.vault.entries(), PINNED_STRIP_MAX)
+            .into_iter()
+            .cloned()
+            .collect();
+        let ar = self.is_arabic();
+        let s = i18n::strings(ar);
+        let mut pending_paste: Option<ClipEntry> = None;
+        let mut pending_select: Option<String> = None;
+        let mut open_pinned_filter = false;
+
+        Frame::new()
+            .fill(SURFACE_SLATE)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(9, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+
+                    let pr = icons::icon_slot(ui, 13.0);
+                    icons::draw_pin_icon(ui.painter(), pr, ACCENT_CYAN, true);
+                    ui.label(
+                        RichText::new(s.pinned_strip_title)
+                            .size(11.5)
+                            .strong()
+                            .color(TEXT_SECONDARY),
+                    );
+
+                    for (idx, entry) in pinned.iter().enumerate() {
+                        let is_selected = self.selected_id.as_deref() == Some(entry.id.as_str());
+                        let chip_fill = if is_selected {
+                            SURFACE_SELECTED
+                        } else {
+                            SURFACE_ELEVATED
+                        };
+                        let chip_border = if is_selected {
+                            ACCENT_CYAN
+                        } else {
+                            BORDER_SUBTLE
+                        };
+                        let chip_label = pinned_chip_label(entry, 24);
+                        let key_hint = format!("Ctrl+{}", idx + 1);
+
+                        let chip_resp = Frame::new()
+                            .fill(chip_fill)
+                            .stroke(Stroke::new(1.0, chip_border))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(7, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(
+                                        RichText::new(key_hint.as_str())
+                                            .size(10.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    if contains_arabic(&chip_label) {
+                                        let job = bidi_layout_job(
+                                            &chip_label,
+                                            FontId::proportional(11.5),
+                                            TEXT_PRIMARY,
+                                            170.0,
+                                            ar,
+                                        );
+                                        ui.label(job);
+                                    } else {
+                                        ui.label(
+                                            RichText::new(chip_label.as_str())
+                                                .size(11.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    }
+                                });
+                            })
+                            .response
+                            .interact(Sense::click())
+                            .on_hover_text(format!(
+                                "{} ({key_hint})\n{}",
+                                s.pinned_chip_tooltip,
+                                truncate_preview(&entry.text, 96)
+                            ));
+
+                        if chip_resp.hovered() {
+                            ui.painter().rect_stroke(
+                                chip_resp.rect,
+                                CornerRadius::same(6),
+                                Stroke::new(1.1, ACCENT_CYAN),
+                                StrokeKind::Inside,
+                            );
+                        }
+
+                        if chip_resp.clicked() {
+                            pending_select = Some(entry.id.clone());
+                            if self.capture.is_none() {
+                                pending_paste = Some(entry.clone());
+                            }
+                        } else if chip_resp.secondary_clicked() {
+                            pending_select = Some(entry.id.clone());
+                            if self.filter != ClipFilter::All && self.filter != ClipFilter::Pinned {
+                                self.filter = ClipFilter::All;
+                            }
+                        }
+                    }
+
+                    if total_pinned > PINNED_STRIP_MAX {
+                        let extra = format!("+{}", total_pinned - PINNED_STRIP_MAX);
+                        let more_resp = render_interactive_bidi_pill(
+                            ui,
+                            &[&extra],
+                            false,
+                            SURFACE_ELEVATED,
+                            BORDER_SUBTLE,
+                            ACCENT_CYAN,
+                        );
+                        if more_resp.clicked() {
+                            open_pinned_filter = true;
+                        }
+                    }
+                });
+            });
+
+        if open_pinned_filter {
+            self.filter = ClipFilter::Pinned;
+        }
+        if let Some(id) = pending_select {
+            self.selected_id = Some(id);
+        }
+        if let Some(entry) = pending_paste {
+            self.execute_clip_action(&entry, ClipAction::AutoPaste);
+        }
+    }
+
     fn render_clip_feed(&mut self, ui: &mut Ui, filtered: &[ClipEntry]) {
         let ar = self.is_arabic();
         let s = i18n::strings(ar);
@@ -1154,12 +2014,20 @@ impl ClipAegisApp {
                     } else {
                         s.empty_search
                     };
-                    ui.label(RichText::new(msg).size(13.0).color(TEXT_SECONDARY));
+                    let job = bidi_layout_job(
+                        msg,
+                        FontId::proportional(13.0),
+                        TEXT_SECONDARY,
+                        ui.available_width().max(200.0),
+                        ar,
+                    );
+                    ui.label(job);
                 });
             return;
         }
 
         let mut pending_action: Option<(ClipEntry, ClipAction)> = None;
+        let should_scroll = std::mem::take(&mut self.scroll_to_selected);
 
         ScrollArea::vertical()
             .id_salt("clip_feed_scroll")
@@ -1208,26 +2076,48 @@ impl ClipAegisApp {
 
                                 // Check if clip contains scrubbable paths, trackers, or patterns
                                 if sanitize_and_redact(&entry.text) != entry.text {
-                                    render_pill_badge(
-                                        ui,
-                                        "Ctrl+R Scrub",
-                                        ACCENT_AMBER_SOFT,
-                                        ACCENT_AMBER,
-                                        ACCENT_AMBER,
-                                    );
+                                    if ar {
+                                        render_bidi_pill_badge(
+                                            ui,
+                                            &["Ctrl+R", s.card_scrub_label],
+                                            true,
+                                            ACCENT_AMBER_SOFT,
+                                            ACCENT_AMBER,
+                                            ACCENT_AMBER,
+                                        );
+                                    } else {
+                                        render_pill_badge(
+                                            ui,
+                                            "Ctrl+R Scrub",
+                                            ACCENT_AMBER_SOFT,
+                                            ACCENT_AMBER,
+                                            ACCENT_AMBER,
+                                        );
+                                    }
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let meta = match entry.image_dims {
-                                        Some((w, h)) => format!("{w}x{h} px"),
-                                        None => format!("{} chars", entry.char_count),
-                                    };
-                                    ui.label(RichText::new(meta).size(11.0).color(TEXT_MUTED));
-                                    ui.label(
-                                        RichText::new(relative_time_label(entry.updated_at_ms))
-                                            .size(11.0)
-                                            .color(TEXT_MUTED),
-                                    );
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    match entry.image_dims {
+                                        Some((w, h)) => {
+                                            ui.label(
+                                                RichText::new(format!("{w}x{h} px"))
+                                                    .size(11.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                        None => {
+                                            let char_tokens =
+                                                i18n::char_count_tokens(entry.char_count, ar);
+                                            render_bidi_muted_tokens(ui, &char_tokens, ar);
+                                        }
+                                    }
+
+                                    let diff_secs = (Utc::now().timestamp_millis()
+                                        - entry.updated_at_ms)
+                                        / 1000;
+                                    let time_tokens = i18n::relative_time_tokens(diff_secs, ar);
+                                    render_bidi_muted_tokens(ui, &time_tokens, ar);
                                 });
                             });
 
@@ -1327,6 +2217,9 @@ impl ClipAegisApp {
                         .response
                         .interact(Sense::click());
 
+                    if should_scroll && is_selected {
+                        card_resp.scroll_to_me(Some(Align::Center));
+                    }
                     if card_resp.clicked() {
                         self.selected_id = Some(entry.id.clone());
                     }
@@ -1576,9 +2469,11 @@ impl ClipAegisApp {
                                     .color(TEXT_PRIMARY),
                             );
                             if !secret_hits.is_empty() {
-                                render_pill_badge(
+                                let count_str = secret_hits.len().to_string();
+                                render_bidi_pill_badge(
                                     ui,
-                                    &format!("{} Secret(s) Scrubbed", secret_hits.len()),
+                                    &[&count_str, s.secrets_scrubbed_label],
+                                    ar,
                                     ACCENT_AMBER_SOFT,
                                     ACCENT_AMBER,
                                     ACCENT_AMBER,
@@ -1587,9 +2482,10 @@ impl ClipAegisApp {
                             if entry.text.contains("C:\\Users\\")
                                 && redacted.contains("C:\\Users\\[USER]\\")
                             {
-                                render_pill_badge(
+                                render_bidi_pill_badge(
                                     ui,
-                                    "Path -> [USER]",
+                                    &[s.path_label, "-> [USER]"],
+                                    ar,
                                     ACCENT_CYAN_SOFT,
                                     ACCENT_CYAN,
                                     ACCENT_CYAN,
@@ -1598,7 +2494,7 @@ impl ClipAegisApp {
                             if url_changed {
                                 render_pill_badge(
                                     ui,
-                                    "Trackers Stripped",
+                                    s.trackers_stripped_label,
                                     ACCENT_EMERALD_SOFT,
                                     ACCENT_EMERALD,
                                     ACCENT_EMERALD,
@@ -1720,13 +2616,18 @@ impl ClipAegisApp {
                     render_posture_chip(
                         ui,
                         "DPAPI + AES-256-GCM",
-                        "Local Vault Encrypted",
+                        s.posture_encrypted_label,
                         ACCENT_EMERALD,
                         |p, r| icons::draw_lock_icon(p, r, ACCENT_EMERALD),
                     );
+                    let rules_badge = if ar {
+                        rules_count.to_string()
+                    } else {
+                        format!("{rules_count}+")
+                    };
                     render_posture_chip(
                         ui,
-                        &format!("{rules_count}+"),
+                        &rules_badge,
                         s.posture_rules_label,
                         ACCENT_AMBER,
                         |p, r| icons::draw_warning_icon(p, r, ACCENT_AMBER),
@@ -1805,15 +2706,26 @@ impl eframe::App for ClipAegisApp {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
                         self.render_popup_posture_strip(ui);
                         self.render_search_and_filters(ui);
-                        ui.add_space(8.0);
+                        ui.add_space(7.0);
+                        self.render_pinned_strip(ui);
+                        if self.vault.entries().iter().any(|e| e.pinned) {
+                            ui.add_space(7.0);
+                        }
                         self.render_clip_feed(ui, &filtered);
                     });
                 } else {
                     self.render_search_and_filters(ui);
-                    ui.add_space(8.0);
+                    ui.add_space(7.0);
+                    self.render_pinned_strip(ui);
+                    if self.vault.entries().iter().any(|e| e.pinned) {
+                        ui.add_space(7.0);
+                    }
                     self.render_clip_feed(ui, &filtered);
                 }
             });
+
+        // C3: Excluded Apps & Password Managers modal overlay
+        self.render_exclusions_modal(&ctx);
 
         if let Some(ctrl) = self.capture.as_mut() {
             ctrl.tick(&ctx);
@@ -1831,6 +2743,96 @@ fn render_pill_badge(ui: &mut Ui, text: &str, fill: Color32, border: Color32, te
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.0).strong().color(text_color));
         });
+}
+
+/// Renders a pill badge with BiDi-isolated tokens in logical reading order so Arabic text and
+/// ASCII/digits stay properly ordered without reversing numbers or tokens.
+fn render_bidi_pill_badge(
+    ui: &mut Ui,
+    tokens: &[&str],
+    rtl: bool,
+    fill: Color32,
+    border: Color32,
+    text_color: Color32,
+) {
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if rtl {
+                    for token in tokens.iter().rev() {
+                        ui.label(RichText::new(*token).size(11.0).strong().color(text_color));
+                    }
+                } else {
+                    for token in tokens {
+                        ui.label(RichText::new(*token).size(11.0).strong().color(text_color));
+                    }
+                }
+            });
+        });
+}
+
+/// Interactive clickable pill badge with crisp hover highlight and BiDi-isolated tokens.
+fn render_interactive_bidi_pill(
+    ui: &mut Ui,
+    tokens: &[&str],
+    rtl: bool,
+    fill: Color32,
+    border: Color32,
+    text_color: Color32,
+) -> egui::Response {
+    let resp = Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if rtl {
+                    for token in tokens.iter().rev() {
+                        ui.label(RichText::new(*token).size(11.0).strong().color(text_color));
+                    }
+                } else {
+                    for token in tokens {
+                        ui.label(RichText::new(*token).size(11.0).strong().color(text_color));
+                    }
+                }
+            });
+        })
+        .response
+        .interact(Sense::click());
+
+    if resp.hovered() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            CornerRadius::same(5),
+            Stroke::new(1.1, ACCENT_CYAN),
+            StrokeKind::Inside,
+        );
+    }
+
+    resp
+}
+
+/// Renders muted card-metadata tokens in logical reading order while keeping digits LTR in RTL mode.
+fn render_bidi_muted_tokens(ui: &mut Ui, tokens: &[String], rtl: bool) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        if rtl {
+            for token in tokens.iter().rev() {
+                ui.label(RichText::new(token.as_str()).size(11.0).color(TEXT_MUTED));
+            }
+        } else {
+            for token in tokens {
+                ui.label(RichText::new(token.as_str()).size(11.0).color(TEXT_MUTED));
+            }
+        }
+    });
 }
 
 fn render_keycap_badge(ui: &mut Ui, key: &str, active: bool) {
@@ -2043,6 +3045,100 @@ pub(crate) fn advance_panic_hotkey_arm(armed_until: &mut Option<Instant>, now: I
     }
 }
 
+/// Resolves layered `Esc` behavior: close modal -> clear search -> hide HUD / blur search -> no-op.
+pub(crate) fn resolve_escape_action(
+    modal_open: bool,
+    search_non_empty: bool,
+    search_focused: bool,
+    popup_mode: bool,
+) -> EscapeAction {
+    if modal_open {
+        EscapeAction::CloseModal
+    } else if search_non_empty {
+        EscapeAction::ClearSearch
+    } else if popup_mode {
+        EscapeAction::HideHud
+    } else if search_focused {
+        EscapeAction::BlurSearch
+    } else {
+        EscapeAction::NoOp
+    }
+}
+
+/// Computes the next bounded selection index for `Up`/`Down` keyboard navigation.
+pub(crate) fn resolve_navigation_index(current: usize, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let clamped_current = current.min(len - 1);
+    if delta < 0 {
+        Some(clamped_current.saturating_sub(delta.unsigned_abs()))
+    } else {
+        Some(clamped_current.saturating_add(delta as usize).min(len - 1))
+    }
+}
+
+/// Resolves `1`..`9` instant quick-paste slot index when neither text editing nor a modal is active.
+pub(crate) fn resolve_quick_paste_slot(
+    key: Key,
+    text_editing: bool,
+    modal_open: bool,
+    filtered_len: usize,
+) -> Option<usize> {
+    if text_editing || modal_open {
+        return None;
+    }
+    let slot = match key {
+        Key::Num1 => 0,
+        Key::Num2 => 1,
+        Key::Num3 => 2,
+        Key::Num4 => 3,
+        Key::Num5 => 4,
+        Key::Num6 => 5,
+        Key::Num7 => 6,
+        Key::Num8 => 7,
+        Key::Num9 => 8,
+        _ => return None,
+    };
+    (slot < filtered_len).then_some(slot)
+}
+
+/// Selects up to `limit` pinned clips in vault display order for the Pinned Clips strip.
+pub(crate) fn pinned_strip_entries(entries: &[ClipEntry], limit: usize) -> Vec<&ClipEntry> {
+    entries.iter().filter(|e| e.pinned).take(limit).collect()
+}
+
+/// Formats a compact single-line chip label for a pinned entry in the Pinned Clips strip.
+pub(crate) fn pinned_chip_label(entry: &ClipEntry, max_chars: usize) -> String {
+    let source = if entry.kind == ClipKind::ImageOcr {
+        entry.ocr_text.as_deref().unwrap_or(&entry.text)
+    } else {
+        &entry.text
+    };
+    let first_line = source
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(&entry.source_app);
+    let mut chars = first_line.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}...")
+    } else {
+        taken
+    }
+}
+
+fn truncate_badge(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}...")
+    } else {
+        taken
+    }
+}
+
 fn truncate_preview(text: &str, max_chars: usize) -> String {
     let single_line: String = text
         .lines()
@@ -2056,19 +3152,5 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
         format!("{taken}...")
     } else {
         taken
-    }
-}
-
-fn relative_time_label(updated_at_ms: i64) -> String {
-    let now_ms = Utc::now().timestamp_millis();
-    let diff_secs = ((now_ms - updated_at_ms) / 1000).max(0);
-    if diff_secs < 60 {
-        "just now".to_owned()
-    } else if diff_secs < 3600 {
-        format!("{}m ago", diff_secs / 60)
-    } else if diff_secs < 86_400 {
-        format!("{}h ago", diff_secs / 3600)
-    } else {
-        format!("{}d ago", diff_secs / 86_400)
     }
 }

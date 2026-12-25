@@ -10,7 +10,9 @@ pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_MCP_HEADERS: usize = 64;
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const SERVER_NAME: &str = "clipaegis";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -143,19 +145,22 @@ pub fn handle_jsonrpc_message(vault: &mut Vault, raw_json: &str) -> Option<Strin
     let params = obj.get("params");
 
     let response = match method {
-        "initialize" => jsonrpc_result(
-            req_id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION
-                }
-            }),
-        ),
+        "initialize" => {
+            let negotiated_version = negotiate_protocol_version(params);
+            jsonrpc_result(
+                req_id,
+                json!({
+                    "protocolVersion": negotiated_version,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION
+                    }
+                }),
+            )
+        }
         "ping" => jsonrpc_result(req_id, json!({})),
         "tools/list" => jsonrpc_result(req_id, tools_list_payload()),
         "tools/call" => handle_tools_call(vault, req_id, params),
@@ -168,6 +173,20 @@ pub fn handle_jsonrpc_message(vault: &mut Vault, raw_json: &str) -> Option<Strin
     };
 
     Some(finalize_outbound_envelope(response))
+}
+
+fn negotiate_protocol_version(params: Option<&Value>) -> &'static str {
+    params
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("protocolVersion"))
+        .and_then(Value::as_str)
+        .and_then(|ver| {
+            SUPPORTED_PROTOCOL_VERSIONS
+                .iter()
+                .copied()
+                .find(|&supported| supported == ver)
+        })
+        .unwrap_or(LATEST_PROTOCOL_VERSION)
 }
 
 /// Mandatory outbound security gate (fail-closed; never panics or aborts under `panic = "abort"`):
@@ -1083,5 +1102,120 @@ mod tests {
         let written = String::from_utf8(wire).expect("utf8");
         assert!(!written.contains(&raw_secret));
         assert!(written.contains("[REDACTED:UNSANITIZABLE_CONTENT]"));
+    }
+
+    #[test]
+    fn initialize_negotiates_all_supported_protocol_versions() {
+        assert_eq!(
+            SUPPORTED_PROTOCOL_VERSIONS,
+            ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].as_slice()
+        );
+        assert_eq!(LATEST_PROTOCOL_VERSION, "2025-11-25");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x55; 32]).expect("vault");
+
+        for (idx, &version) in SUPPORTED_PROTOCOL_VERSIONS.iter().enumerate() {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0.0" }
+                }
+            })
+            .to_string();
+
+            let raw_resp = handle_jsonrpc_message(&mut vault, &req).expect("initialize response");
+            let parsed: Value = serde_json::from_str(&raw_resp).expect("valid json");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(parsed["id"], idx + 1);
+            assert_eq!(
+                parsed["result"]["protocolVersion"].as_str(),
+                Some(version),
+                "expected server to echo supported protocolVersion {version}"
+            );
+            assert_eq!(parsed["result"]["serverInfo"]["name"], SERVER_NAME);
+            assert_eq!(parsed["result"]["serverInfo"]["version"], SERVER_VERSION);
+            assert!(parsed["result"]["capabilities"]["tools"].is_object());
+        }
+    }
+
+    #[test]
+    fn initialize_falls_back_to_latest_for_unknown_or_missing_protocol_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x66; 32]).expect("vault");
+
+        let poisoned_secret = synthetic_openai_key();
+        let cases = vec![
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2023-01-01" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": { "protocolVersion": "2099-12-31" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": { "protocolVersion": "" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "initialize",
+                "params": {}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "initialize"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "initialize",
+                "params": { "protocolVersion": 20251125 }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "initialize",
+                "params": { "protocolVersion": Value::Null }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "initialize",
+                "params": { "protocolVersion": poisoned_secret.as_str() }
+            }),
+        ];
+
+        for req in cases {
+            let raw_resp = handle_jsonrpc_message(&mut vault, &req.to_string())
+                .expect("initialize fallback response");
+            assert!(
+                !raw_resp.contains(&poisoned_secret),
+                "initialize must never echo untrusted or secret protocolVersion values"
+            );
+            assert!(clipaegis_guard::scan_secrets(&raw_resp).is_empty());
+
+            let parsed: Value = serde_json::from_str(&raw_resp).expect("valid json");
+            assert_eq!(
+                parsed["result"]["protocolVersion"].as_str(),
+                Some(LATEST_PROTOCOL_VERSION),
+                "expected fallback to {LATEST_PROTOCOL_VERSION} for request {req}"
+            );
+            assert_eq!(parsed["result"]["serverInfo"]["name"], SERVER_NAME);
+            assert_eq!(parsed["result"]["serverInfo"]["version"], SERVER_VERSION);
+        }
     }
 }

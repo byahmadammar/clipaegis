@@ -110,32 +110,36 @@ pub fn configure_visuals(ctx: &egui::Context) {
     visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT_PRIMARY);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
-    ctx.set_visuals_of(Theme::Dark, visuals);
+    ctx.set_visuals_of(Theme::Dark, visuals.clone());
+    ctx.set_visuals_of(Theme::Light, visuals);
 
-    ctx.style_mut_of(Theme::Dark, |style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        style.spacing.window_margin = Margin::same(12);
-        style.text_styles.insert(
-            TextStyle::Heading,
-            FontId::new(19.0, FontFamily::Proportional),
-        );
-        style
-            .text_styles
-            .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
-        style.text_styles.insert(
-            TextStyle::Button,
-            FontId::new(13.0, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Small,
-            FontId::new(11.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Monospace,
-            FontId::new(12.5, FontFamily::Monospace),
-        );
-    });
+    ctx.style_mut_of(Theme::Dark, apply_obsidian_style);
+    ctx.style_mut_of(Theme::Light, apply_obsidian_style);
+}
+
+fn apply_obsidian_style(style: &mut egui::Style) {
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.window_margin = Margin::same(12);
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(19.0, FontFamily::Proportional),
+    );
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::new(13.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new(11.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(12.5, FontFamily::Monospace),
+    );
 }
 
 /// Builds `eframe::NativeOptions` with DX12 + WARP/software adapter fallback for Windows Sandbox

@@ -291,7 +291,9 @@ pub fn populate_demo_vault(vault: &mut Vault) -> Result<DemoClipIds, String> {
     // 3. Procedural dark terminal/architecture PNG screenshot with bilingual OCR text
     let png_bytes = generate_demo_ocr_png()?;
     let ocr_text = concat!(
-        "ClipAegis v1.0.0 — Zero-Cloud Architecture\n",
+        "ClipAegis v",
+        env!("CARGO_PKG_VERSION"),
+        " — Zero-Cloud Architecture\n",
         "Master Key: Windows DPAPI (CRYPTPROTECT_UI_FORBIDDEN)\n",
         "Vault Cipher: AES-256-GCM + 96-bit CSPRNG Nonce + AAD\n",
         "Firewall: 65 Secret Detectors | WinRT Offline OCR\n",

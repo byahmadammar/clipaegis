@@ -9,17 +9,21 @@ pub struct Strings {
     pub subtitle_en: &'static str,
     pub blocked_label: &'static str,
     pub zero_disk_label: &'static str,
+    pub zero_disk_unit: &'static str,
     pub incognito_active: &'static str,
     pub incognito_off: &'static str,
     pub panic_wipe: &'static str,
     pub panic_confirm: &'static str,
     pub lang_toggle_target: &'static str,
     pub search_hint: &'static str,
+    pub btn_clear: &'static str,
     pub filter_all: &'static str,
     pub filter_pinned: &'static str,
     pub filter_code: &'static str,
     pub filter_links: &'static str,
     pub filter_ocr: &'static str,
+    pub pinned_strip_title: &'static str,
+    pub pinned_chip_tooltip: &'static str,
     pub empty_vault: &'static str,
     pub empty_search: &'static str,
     pub inspector_title: &'static str,
@@ -43,16 +47,41 @@ pub struct Strings {
     pub shortcut_pin: &'static str,
     pub shortcut_ocr: &'static str,
     pub shortcut_del: &'static str,
-    pub secret_shield_prefix: &'static str,
+    pub shortcut_search: &'static str,
+    pub shortcut_esc: &'static str,
+    pub secret_blocked_title: &'static str,
     pub auto_clear_prefix: &'static str,
+    pub footer_excluded_label: &'static str,
+    pub footer_rules_label: &'static str,
+    pub footer_mcp_label: &'static str,
+    pub card_scrub_label: &'static str,
+    pub secrets_scrubbed_label: &'static str,
+    pub path_label: &'static str,
+    pub trackers_stripped_label: &'static str,
     pub posture_title: &'static str,
     pub posture_incognito_banner: &'static str,
+    pub posture_encrypted_label: &'static str,
     pub posture_mcp_label: &'static str,
     pub posture_appdata_label: &'static str,
     pub posture_rules_label: &'static str,
     pub no_changes_needed: &'static str,
     pub diff_changes_applied: &'static str,
     pub quick_hud_title: &'static str,
+    pub exclusions_title: &'static str,
+    pub exclusions_subtitle: &'static str,
+    pub exclusions_input_hint: &'static str,
+    pub exclusions_btn_add: &'static str,
+    pub exclusions_btn_reset: &'static str,
+    pub exclusions_btn_done: &'static str,
+    pub exclusions_empty: &'static str,
+    pub exclusions_os_note: &'static str,
+    pub exclusions_footer_tooltip: &'static str,
+    pub exclusions_builtin_badge: &'static str,
+    pub exclusions_err_empty: &'static str,
+    pub exclusions_err_non_ascii: &'static str,
+    pub exclusions_err_invalid: &'static str,
+    pub exclusions_err_too_long: &'static str,
+    pub exclusions_err_duplicate: &'static str,
 }
 
 pub const EN: Strings = Strings {
@@ -60,17 +89,21 @@ pub const EN: Strings = Strings {
     subtitle_en: "Zero-Cloud DPAPI Vault  |  Smart Paste Firewall",
     blocked_label: "Blocked",
     zero_disk_label: "0 Disk Writes",
+    zero_disk_unit: "Disk Writes",
     incognito_active: "Incognito Paused",
     incognito_off: "Incognito",
     panic_wipe: "Panic Wipe",
     panic_confirm: "Confirm Wipe",
     lang_toggle_target: "العربية",
     search_hint: "Search vault (fuzzy + Arabic normalized)...",
+    btn_clear: "Clear",
     filter_all: "All",
     filter_pinned: "Pinned",
     filter_code: "Code",
     filter_links: "Links",
     filter_ocr: "Images / OCR",
+    pinned_strip_title: "Pinned",
+    pinned_chip_tooltip: "Click to paste pinned clip",
     empty_vault: "Vault is empty. Copy text, code, links, or screenshots to encrypt locally.",
     empty_search: "No encrypted clips match your current filter or search query.",
     inspector_title: "Clip Inspector",
@@ -94,35 +127,67 @@ pub const EN: Strings = Strings {
     shortcut_pin: "Pin",
     shortcut_ocr: "Copy OCR",
     shortcut_del: "Delete",
-    secret_shield_prefix: "Secret Shield Blocked:",
+    shortcut_search: "Search",
+    shortcut_esc: "Close",
+    secret_blocked_title: "Secret Blocked!",
     auto_clear_prefix: "Auto-Clear in",
+    footer_excluded_label: "Excluded",
+    footer_rules_label: "Rules",
+    footer_mcp_label: "Redacted",
+    card_scrub_label: "Scrub",
+    secrets_scrubbed_label: "Secret(s) Scrubbed",
+    path_label: "Path",
+    trackers_stripped_label: "Trackers Stripped",
     posture_title: "Security Posture & Zero-Cloud Telemetry",
     posture_incognito_banner:
         "Incognito Pause Active — New clipboard items are ignored (0 Disk Writes)",
+    posture_encrypted_label: "Local Vault Encrypted",
     posture_mcp_label: "Mandatory MCP Redaction",
     posture_appdata_label: "Zero AppData Writes",
     posture_rules_label: "Secret Rules Active",
     no_changes_needed: "Already clean — no secrets or tracking params detected.",
     diff_changes_applied: "Sanitized — secrets, user paths & tracking params scrubbed.",
     quick_hud_title: "Quick-Paste Vault HUD",
+    exclusions_title: "Excluded Apps & Password Managers",
+    exclusions_subtitle:
+        "Clipboard updates from these processes are skipped automatically with 0 disk writes.",
+    exclusions_input_hint: "e.g. protonpass.exe",
+    exclusions_btn_add: "Add",
+    exclusions_btn_reset: "Reset Defaults",
+    exclusions_btn_done: "Done",
+    exclusions_empty:
+        "No excluded processes configured. Add an executable filename above or reset defaults.",
+    exclusions_os_note:
+        "Windows OS exclusion clipboard formats (ExcludeClipboardContentFromMonitorProcessing, CanIncludeInClipboardHistory=0) are always enforced regardless of this list.",
+    exclusions_footer_tooltip: "Manage excluded apps & password managers",
+    exclusions_builtin_badge: "Built-in",
+    exclusions_err_empty: "Enter a process filename such as protonpass.exe.",
+    exclusions_err_non_ascii: "Use an ASCII executable filename (e.g. protonpass.exe).",
+    exclusions_err_invalid: "Enter a bare executable filename without paths or special characters.",
+    exclusions_err_too_long: "Process filename is too long.",
+    exclusions_err_duplicate: "That process is already excluded.",
 };
 
 pub const AR: Strings = Strings {
     subtitle_ar: "خزنة حافظة محلية مشفرة بدون سحابة",
     subtitle_en: "",
     blocked_label: "أسرار محجوبة",
-    zero_disk_label: "صفر كتابة على القرص",
+    zero_disk_label: "0 كتابة على القرص",
+    zero_disk_unit: "كتابة على القرص",
     incognito_active: "التصفح الخفي مفعل",
     incognito_off: "إيقاف خفي",
     panic_wipe: "مسح طارئ",
     panic_confirm: "تأكيد المسح",
     lang_toggle_target: "English",
     search_hint: "ابحث في الخزنة مع توحيد الهمزات والتشكيل...",
+    btn_clear: "مسح",
     filter_all: "الكل",
-    filter_pinned: "المثبتة",
+    filter_pinned: "المثبّتة",
     filter_code: "الأكواد",
     filter_links: "الروابط",
     filter_ocr: "الصور والنصوص",
+    pinned_strip_title: "المثبّتة",
+    pinned_chip_tooltip: "انقر للصق العنصر المثبّت",
     empty_vault: "الخزنة فارغة حاليا. انسخ نصوصا أو أكوادا أو صورا لتشفيرها محليا.",
     empty_search: "لا توجد عناصر مطابقة لبحثك الحالي.",
     inspector_title: "معاينة العنصر",
@@ -134,7 +199,7 @@ pub const AR: Strings = Strings {
     ocr_image_preview: "معاينة اللقطة المشفرة",
     btn_paste: "لصق تلقائي",
     btn_paste_clean: "لصق نظيف",
-    btn_paste_redacted: "لصق منقح",
+    btn_paste_redacted: "لصق منقّح",
     btn_pin: "تثبيت",
     btn_unpin: "إلغاء التثبيت",
     btn_copy_ocr: "نسخ النص المستخرج",
@@ -142,20 +207,46 @@ pub const AR: Strings = Strings {
     shortcut_quick: "لصق سريع",
     shortcut_paste: "لصق",
     shortcut_clean: "لصق نظيف",
-    shortcut_redact: "لصق منقح",
+    shortcut_redact: "لصق منقّح",
     shortcut_pin: "تثبيت",
     shortcut_ocr: "نسخ نص الصورة",
     shortcut_del: "حذف",
-    secret_shield_prefix: "درع الأسرار حجب:",
+    shortcut_search: "بحث",
+    shortcut_esc: "إغلاق",
+    secret_blocked_title: "تم حجب سر!",
     auto_clear_prefix: "مسح تلقائي خلال",
+    footer_excluded_label: "مستبعدة",
+    footer_rules_label: "قاعدة",
+    footer_mcp_label: "منقّح",
+    card_scrub_label: "تنقيح",
+    secrets_scrubbed_label: "أسرار منقّحة",
+    path_label: "المسار",
+    trackers_stripped_label: "إزالة التتبع",
     posture_title: "حالة الأمان والتشفير المحلي",
     posture_incognito_banner: "الإيقاف الخفي مفعل — يتم تجاهل كل ما ينسخ الآن دون كتابة على القرص",
+    posture_encrypted_label: "خزنة محلية مشفّرة",
     posture_mcp_label: "تنقيح إجباري لبروتوكول",
     posture_appdata_label: "تخزين محمول بدون مجلد النظام",
     posture_rules_label: "قاعدة كشف أسرار فعالة",
     no_changes_needed: "المحتوى نظيف بالفعل ولا يحتوي على أسرار أو معلمات تتبع.",
     diff_changes_applied: "تم التنقيح — إخفاء الأسرار ومسارات المستخدم ومعلمات التتبع.",
     quick_hud_title: "نافذة اللصق السريع",
+    exclusions_title: "التطبيقات المستبعدة ومديرو كلمات المرور",
+    exclusions_subtitle: "يتم تجاهل عناصر الحافظة من هذه التطبيقات تلقائياً مع 0 كتابة على القرص.",
+    exclusions_input_hint: "مثال: protonpass.exe",
+    exclusions_btn_add: "إضافة",
+    exclusions_btn_reset: "استعادة الافتراضي",
+    exclusions_btn_done: "تم",
+    exclusions_empty: "لا توجد تطبيقات مستبعدة حالياً. أضف اسم ملف تنفيذي أعلاه أو استعد الافتراضي.",
+    exclusions_os_note:
+        "علامات استبعاد حافظة Windows (ExcludeClipboardContentFromMonitorProcessing) مفعّلة دائماً تلقائياً بغض النظر عن هذه القائمة.",
+    exclusions_footer_tooltip: "إدارة التطبيقات المستبعدة ومديري كلمات المرور",
+    exclusions_builtin_badge: "مضمّن",
+    exclusions_err_empty: "أدخل اسم ملف تنفيذي مثل protonpass.exe.",
+    exclusions_err_non_ascii: "استخدم أحرفاً إنجليزية فقط لاسم الملف التنفيذي.",
+    exclusions_err_invalid: "أدخل اسم الملف التنفيذي فقط بدون مسارات أو رموز غير صالحة.",
+    exclusions_err_too_long: "اسم الملف التنفيذي طويل جداً.",
+    exclusions_err_duplicate: "هذا التطبيق مضاف بالفعل إلى قائمة الاستبعاد.",
 };
 
 pub fn strings(arabic: bool) -> &'static Strings {
@@ -163,6 +254,101 @@ pub fn strings(arabic: bool) -> &'static Strings {
         &AR
     } else {
         &EN
+    }
+}
+
+/// Formats an elapsed duration in seconds into a localized relative-time label.
+pub fn format_relative_time(diff_secs: i64, arabic: bool) -> String {
+    let clamped = diff_secs.max(0);
+    if arabic {
+        if clamped < 60 {
+            "الآن".to_owned()
+        } else if clamped < 3600 {
+            format!("منذ {} د", clamped / 60)
+        } else if clamped < 86_400 {
+            format!("منذ {} س", clamped / 3600)
+        } else {
+            format!("منذ {} ي", clamped / 86_400)
+        }
+    } else if clamped < 60 {
+        "just now".to_owned()
+    } else if clamped < 3600 {
+        format!("{}m ago", clamped / 60)
+    } else if clamped < 86_400 {
+        format!("{}h ago", clamped / 3600)
+    } else {
+        format!("{}d ago", clamped / 86_400)
+    }
+}
+
+/// Splits localized relative time into BiDi-isolated tokens in logical reading order
+/// so digits never reverse inside Arabic RTL layouts.
+pub fn relative_time_tokens(diff_secs: i64, arabic: bool) -> Vec<String> {
+    let clamped = diff_secs.max(0);
+    if !arabic {
+        return vec![format_relative_time(clamped, false)];
+    }
+    if clamped < 60 {
+        vec!["الآن".to_owned()]
+    } else if clamped < 3600 {
+        vec!["منذ".to_owned(), (clamped / 60).to_string(), "د".to_owned()]
+    } else if clamped < 86_400 {
+        vec![
+            "منذ".to_owned(),
+            (clamped / 3600).to_string(),
+            "س".to_owned(),
+        ]
+    } else {
+        vec![
+            "منذ".to_owned(),
+            (clamped / 86_400).to_string(),
+            "ي".to_owned(),
+        ]
+    }
+}
+
+/// Formats a clip character count into a localized label (`132 chars` / `132 حرف`).
+pub fn format_char_count(count: usize, arabic: bool) -> String {
+    if arabic {
+        format!("{count} حرف")
+    } else {
+        format!("{count} chars")
+    }
+}
+
+/// Splits character count into BiDi-isolated tokens in logical reading order.
+pub fn char_count_tokens(count: usize, arabic: bool) -> Vec<String> {
+    if arabic {
+        vec![count.to_string(), "حرف".to_owned()]
+    } else {
+        vec![format_char_count(count, false)]
+    }
+}
+
+/// Formats the footer excluded-apps pill label (`11 Excluded` / `11 مستبعدة`).
+pub fn format_excluded_pill(count: usize, arabic: bool) -> String {
+    if arabic {
+        format!("{count} {}", AR.footer_excluded_label)
+    } else {
+        format!("{count} {}", EN.footer_excluded_label)
+    }
+}
+
+/// Formats the footer secret-rules pill label (`65+ Rules` / `65 قاعدة`).
+pub fn format_rules_pill(count: usize, arabic: bool) -> String {
+    if arabic {
+        format!("{count} {}", AR.footer_rules_label)
+    } else {
+        format!("{count}+ {}", EN.footer_rules_label)
+    }
+}
+
+/// Formats the footer MCP status pill label (`MCP Redacted` / `MCP منقّح`).
+pub fn format_mcp_pill(arabic: bool) -> &'static str {
+    if arabic {
+        "MCP منقّح"
+    } else {
+        "MCP Redacted"
     }
 }
 
