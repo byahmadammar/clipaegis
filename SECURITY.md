@@ -6,13 +6,14 @@ ClipAegis treats the OS clipboard as a high-risk credential boundary. Every comp
 
 | Version | Security Support |
 | --- | --- |
+| `1.1.x` (`main`) | Supported |
 | `1.0.x` | Supported |
 
 ## Cryptographic & Runtime Threat Model
 
 ### 1. Zero Cloud, Zero Telemetry, Portable Data Isolation
 - ClipAegis includes **zero** networking crates, HTTP clients, telemetry SDKs, or background auto-updaters.
-- All persistent files (`vault.aegis`, `master.key.dpapi`, `config.json`) live strictly inside the portable `data/` folder adjacent to `clipaegis.exe` (or `CLIPAEGIS_DATA_DIR` / `--data-dir` when explicitly configured).
+- All persistent files (`vault.aegis`, `master.key.dpapi`, `config.json`, `excluded_processes.json`) live strictly inside the portable `data/` folder adjacent to `clipaegis.exe` (or `CLIPAEGIS_DATA_DIR` / `--data-dir` when explicitly configured).
 - On standalone portable ZIP and Scoop (`persist: "data"`) installs, `0` files are ever written to `%APPDATA%`, `%LOCALAPPDATA%`, or the Windows Registry. (On **WinGet** portable installs, `winget` itself places `<exe_dir>` under `%LOCALAPPDATA%\Microsoft\WinGet\Packages\...`, so the exe-adjacent `<exe_dir>\data` folder resides inside that WinGet package directory unless overridden via `--data-dir` or `CLIPAEGIS_DATA_DIR`.)
 
 ### 2. DPAPI Key Wrapping + AES-256-GCM Authenticated Encryption
@@ -30,10 +31,10 @@ ClipAegis treats the OS clipboard as a high-risk credential boundary. Every comp
 - **Safe Key-First Rotation**: Generates and DPAPI-wraps a brand-new 256-bit CSPRNG master key *before* any destructive step (preventing partial-failure zero-key states and poisoning the `Vault` against writes if an I/O fault occurs mid-wipe), zeroizes the old key and every clip buffer in RAM, zero-overwrites and unlinks `master.key.dpapi`, deletes `vault.aegis` and `*.tmp` files, installs the new `master.key.dpapi` via fast atomic rename (intentionally omitting synchronous `FlushFileBuffers` / `MOVEFILE_WRITE_THROUGH` hardware barriers during wipe to stay well under `<10 ms`), and clears the Windows OS clipboard.
 
 ### 4. 65-Rule Secret Firewall, Smart Paste & Password-Manager Immunity (`0` Disk Writes)
-- **OS Exclusion Formats**: Honors `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`, and `Clipboard Viewer Ignore` *before* reading `CF_UNICODETEXT` or `CF_DIB`.
-- **Password-Manager Process Shield**: Automatically ignores copies originating from Bitwarden, 1Password, KeePassXC, KeePass, ProtonPass, Dashlane, LastPass, Windows `CredentialUIBroker.exe`, Enpass, NordPass, and RoboForm.
+- **OS Exclusion Formats (Inbound & Outbound)**: Honors `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`, and `Clipboard Viewer Ignore` *before* reading `CF_UNICODETEXT` or `CF_DIB`, and stamps those same OS history/cloud-sync exclusion formats when auto-pasting decrypted vault clips or copying OCR text back onto the OS clipboard.
+- **Password-Manager Process Shield**: Automatically ignores copies originating from Bitwarden, 1Password, KeePassXC, KeePass, ProtonPass, Dashlane, LastPass, Windows `CredentialUIBroker.exe`, Enpass, NordPass, and RoboForm, plus user-configured exclusions stored in `excluded_processes.json`.
 - **65-Rule Secret Firewall**: Evaluates 65 linear-time DFA regex + checksum validators (AI/LLM keys, Git/package PATs, AWS/GCP/Azure credentials, Stripe/Slack/SaaS tokens, PEM/OpenSSH private keys, JWTs, DB URIs & HTTP/FTP/SSH/Git basic-auth URLs with credentials, BIP-39 12/15/18/21/24-word mnemonics with 2048-word validation, Luhn-verified payment cards, and 6-digit OTPs).
-- Detected secrets perform **`0` disk writes** and arm a sequence-guarded (`GetClipboardSequenceNumber`) 30-second OS clipboard auto-clear timer that never clobbers newer copies.
+- Detected secrets perform **`0` disk writes** (blocked counters stay strictly in RAM; neither `vault.aegis` nor `config.json` is written), display non-disclosing alert previews (public vendor prefixes only; `[REDACTED]` for BIP-39 phrases, cards, and prefixless secrets), and arm a sequence-guarded (`GetClipboardSequenceNumber`) 30-second OS clipboard auto-clear timer that never clobbers newer copies.
 - **Global Paste-Redacted (`Ctrl+Shift+R`) vs In-Window (`Ctrl+R`)**: Pressing `Ctrl+Shift+R` globally reads and scrubs the **current live OS clipboard text** (even when that clip was blocked from vault persistence by the Secret Firewall or copied while Incognito Pause is active, while still honoring OS exclusion flags and password-manager exclusions) and auto-pastes it into the target window; pressing `Ctrl+R` inside the ClipAegis window pastes the selected vault entry in redacted form.
 
 ### 5. Mandatory-Redacted, Fail-Closed MCP Server (`clipaegis mcp`)
@@ -51,6 +52,7 @@ ClipAegis treats the OS clipboard as a high-risk credential boundary. Every comp
 1. **DPAPI User & Machine Binding**: Windows DPAPI ties `master.key.dpapi` to the Windows user credential profile that created it on that machine. Copying a portable `data\` folder to a different PC or Windows account—or performing an offline administrator password reset—makes `master.key.dpapi` undecryptable by design.
 2. **Recovering an Unreadable Vault (`clipaegis wipe --confirm`)**: If `Vault::open` fails (for example after moving `data\` across machines/accounts, encountering tamper detection, or interrupting a key rotation), close ClipAegis and run `clipaegis wipe --confirm` (which falls back to `Vault::force_reset`, erasing `master.key.dpapi` and `vault.aegis` while keeping `config.json` so the next launch generates a fresh key). While ClipAegis GUI is running, `clipaegis wipe --confirm` safely refuses execution rather than racing the live GUI writer.
 3. **Physical Storage Remnants**: User-mode file overwrites and unlinks cannot guarantee erasure of physical flash remnants caused by SSD/NVMe wear-leveling, NTFS MFT-resident small files, Volume Shadow Copies, or OS pagefile/hibernation files. Enable full-disk encryption (**Windows BitLocker**) on any machine handling sensitive secrets.
+4. **Offline OCR Availability Caveat**: Screenshot secret scanning depends on installed Windows WinRT OCR language packs. If no WinRT OCR language pack is available on the host, copied screenshots are stored encrypted inside `vault.aegis` without OCR text secret inspection.
 
 ## Reporting a Vulnerability
 
@@ -65,3 +67,22 @@ Please include:
 - Expected vs. observed security boundary behavior
 
 We aim to acknowledge reports within **48 hours** and ship fixes with regression proofs in [`tests/adversarial_security.rs`](tests/adversarial_security.rs).
+
+## Release Verification Procedure
+
+Before extracting or executing a downloaded portable release:
+
+1. **Verify the Archive Checksum (`.sha256` / `SHA256SUMS.txt`):**
+   ```powershell
+   $expected = (Get-Content .\ClipAegis-v1.1.0-win-x64-Portable.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
+   $actual = (Get-FileHash .\ClipAegis-v1.1.0-win-x64-Portable.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+   if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
+   Write-Host "ZIP SHA-256 verified: $actual"
+   ```
+2. **Verify Internal Executable & SBOM Parity (`BUILD_MANIFEST.json` & `SBOM.cdx.json`):**
+   ```powershell
+   $manifest = Get-Content .\ClipAegis-v1.1.0-Portable\BUILD_MANIFEST.json -Raw | ConvertFrom-Json
+   $exeSha = (Get-FileHash .\ClipAegis-v1.1.0-Portable\clipaegis.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+   if ($exeSha -ne $manifest.executable_sha256) { throw "Executable SHA-256 mismatch!" }
+   ```
+3. **Inspect Dependencies:** Review `SBOM.cdx.json` (CycloneDX 1.5) and `THIRD_PARTY_LICENSES.txt` shipped inside the portable package, or compile from audited source using `cargo build --release --locked --offline`.

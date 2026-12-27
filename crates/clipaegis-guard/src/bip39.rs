@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 const BIP39_RAW: &str = include_str!("bip39_english.txt");
@@ -124,7 +123,8 @@ fn validate_mnemonic_tokens(tokens: &[WordSpan<'_>]) -> bool {
         return false;
     }
 
-    let mut distinct: BTreeSet<([u8; 8], usize)> = BTreeSet::new();
+    let mut first_word: Option<([u8; 8], usize)> = None;
+    let mut has_two_distinct = false;
     let mut prose_hits = 0usize;
     for tok in tokens {
         let Some((buf, len)) = normalize_bip39_word(tok.word) else {
@@ -133,16 +133,20 @@ fn validate_mnemonic_tokens(tokens: &[WordSpan<'_>]) -> bool {
         let Ok(lower) = std::str::from_utf8(&buf[..len]) else {
             return false;
         };
-        if wordlist().binary_search(&lower).is_err() {
+        if !is_in_wordlist_lower(lower) {
             return false;
         }
-        distinct.insert((buf, len));
+        match first_word {
+            None => first_word = Some((buf, len)),
+            Some(first) if first != (buf, len) => has_two_distinct = true,
+            _ => {}
+        }
         if PROSE_GRAMMAR_WORDS.binary_search(&lower).is_ok() {
             prose_hits += 1;
         }
     }
 
-    if distinct.len() < 2 {
+    if !has_two_distinct {
         return false;
     }
 
@@ -352,32 +356,42 @@ fn scan_inline_numbered_and_delimited_line<'a>(
         return;
     }
 
+    let bytes = slice.as_bytes();
+    let has_one = bytes.contains(&b'1');
+    let has_comma = bytes.contains(&b',');
+    let has_hyphen = bytes.contains(&b'-');
+    if !has_one && !has_comma && !has_hyphen {
+        return;
+    }
+
     // 1. Inline numbered formats (including `1) word`, `1: word`, `1.word`, `1- word`)
     // that clause splitting on `)` / `:` would otherwise fragment.
     let mut raw_tokens: Vec<WordSpan<'_>> = Vec::new();
-    let mut tok_start: Option<usize> = None;
-    for (rel_idx, ch) in slice.char_indices() {
-        if ch.is_whitespace() {
-            if let Some(s) = tok_start.take() {
-                raw_tokens.push(WordSpan {
-                    word: &slice[s..rel_idx],
-                    start: line_start + s,
-                    end: line_start + rel_idx,
-                });
+    if has_one || has_hyphen {
+        let mut tok_start: Option<usize> = None;
+        for (rel_idx, ch) in slice.char_indices() {
+            if ch.is_whitespace() {
+                if let Some(s) = tok_start.take() {
+                    raw_tokens.push(WordSpan {
+                        word: &slice[s..rel_idx],
+                        start: line_start + s,
+                        end: line_start + rel_idx,
+                    });
+                }
+            } else if tok_start.is_none() {
+                tok_start = Some(rel_idx);
             }
-        } else if tok_start.is_none() {
-            tok_start = Some(rel_idx);
+        }
+        if let Some(s) = tok_start {
+            raw_tokens.push(WordSpan {
+                word: &slice[s..],
+                start: line_start + s,
+                end: line_end,
+            });
         }
     }
-    if let Some(s) = tok_start {
-        raw_tokens.push(WordSpan {
-            word: &slice[s..],
-            start: line_start + s,
-            end: line_end,
-        });
-    }
 
-    if raw_tokens.len() >= 12 && slice.as_bytes().contains(&b'1') {
+    if has_one && raw_tokens.len() >= 12 {
         let mut numbered_words: Vec<WordSpan<'_>> = Vec::new();
         let mut idx = 0usize;
         let mut expected_num = 1usize;
@@ -431,7 +445,7 @@ fn scan_inline_numbered_and_delimited_line<'a>(
 
     // 2. Comma-separated / JSON-array BIP-39 sequences:
     //    `abandon, ability, ..., accident` or `["abandon", "ability", ..., "accident"]`.
-    if slice.as_bytes().contains(&b',') {
+    if has_comma {
         let mut comma_run: Vec<WordSpan<'_>> = Vec::new();
         let mut seg_start = 0usize;
         let mut process_segment = |seg_s: usize, seg_e: usize, run: &mut Vec<WordSpan<'a>>| {
@@ -480,7 +494,7 @@ fn scan_inline_numbered_and_delimited_line<'a>(
     }
 
     // 3. Hyphen-separated BIP-39 sequences (`abandon-ability-able-...-accident`).
-    if slice.as_bytes().contains(&b'-') {
+    if has_hyphen {
         for tok in &raw_tokens {
             if !tok.word.as_bytes().contains(&b'-') || tok.word.len() < 47 {
                 continue;

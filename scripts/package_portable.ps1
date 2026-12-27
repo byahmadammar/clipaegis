@@ -41,22 +41,55 @@ foreach ($doc in @('README.md', 'LICENSE', 'SECURITY.md')) {
 }
 [System.IO.File]::WriteAllText((Join-Path $PortableDir 'data\.gitkeep'), '', [System.Text.Encoding]::ASCII)
 
-# Generate THIRD_PARTY_LICENSES.txt via offline cargo metadata.
-$MetaRaw = cargo metadata --format-version 1 --offline
-if ($LASTEXITCODE -ne 0) { throw "cargo metadata --offline failed" }
+# Generate THIRD_PARTY_LICENSES.txt and CycloneDX 1.5 SBOM via locked offline cargo metadata.
+$MetaRaw = cargo metadata --format-version 1 --locked --offline
+if ($LASTEXITCODE -ne 0) { throw "cargo metadata --locked --offline failed" }
 $Meta = $MetaRaw | ConvertFrom-Json
+$BuiltAtUtc = (Get-Date).ToUniversalTime().ToString('o')
 $LicenseLines = @(
     "ClipAegis v$Version - Third-Party Dependency License Notice",
-    "Generated: $((Get-Date).ToUniversalTime().ToString('o'))",
+    "Generated: $BuiltAtUtc",
     "================================================================",
     ""
 )
+$SbomComponents = @()
 foreach ($pkg in ($Meta.packages | Sort-Object name, version)) {
     $lic = if ($null -ne $pkg.license) { [string]$pkg.license } else { 'UNKNOWN (see crate repository)' }
     $repo = if ($null -ne $pkg.repository) { [string]$pkg.repository } else { '' }
     $LicenseLines += "- $($pkg.name) v$($pkg.version) | $lic | $repo"
+    $comp = [ordered]@{
+        type = 'library'
+        name = [string]$pkg.name
+        version = [string]$pkg.version
+        purl = "pkg:cargo/$($pkg.name)@$($pkg.version)"
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$pkg.license)) {
+        $comp['licenses'] = @([ordered]@{ expression = [string]$pkg.license })
+    }
+    $SbomComponents += [PSCustomObject]$comp
 }
 [System.IO.File]::WriteAllText((Join-Path $PortableDir 'THIRD_PARTY_LICENSES.txt'), (($LicenseLines -join "`n") + "`n"), $Utf8NoBom)
+
+$SbomObj = [PSCustomObject]@{
+    bomFormat = 'CycloneDX'
+    specVersion = '1.5'
+    version = 1
+    metadata = [PSCustomObject]@{
+        timestamp = $BuiltAtUtc
+        component = [PSCustomObject]@{
+            type = 'application'
+            name = 'clipaegis'
+            version = $Version
+        }
+    }
+    components = $SbomComponents
+}
+$SbomJson = ($SbomObj | ConvertTo-Json -Depth 6) + "`n"
+$InnerSbomPath = Join-Path $PortableDir 'SBOM.cdx.json'
+$OuterSbomPath = Join-Path $ReleaseDir "ClipAegis-v$Version-sbom.cdx.json"
+[System.IO.File]::WriteAllText($InnerSbomPath, $SbomJson, $Utf8NoBom)
+[System.IO.File]::WriteAllText($OuterSbomPath, $SbomJson, $Utf8NoBom)
+$SbomSha256 = (Get-FileHash -Path $InnerSbomPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
 # Compute executable SHA-256 and write inner portable BUILD_MANIFEST.json.
 $ExeSha256 = (Get-FileHash -Path $StagedExe -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -75,7 +108,6 @@ if ([string]::IsNullOrWhiteSpace($TestedHead)) {
     $TestedHead = (git -C $RepoRoot rev-parse HEAD 2>$null | Out-String).Trim()
 }
 
-$BuiltAtUtc = (Get-Date).ToUniversalTime().ToString('o')
 $InnerManifest = [PSCustomObject]@{
     product = 'ClipAegis'
     version = $Version
@@ -88,13 +120,15 @@ $InnerManifest = [PSCustomObject]@{
     executable = 'clipaegis.exe'
     executable_bytes = $ExeBytes
     executable_sha256 = $ExeSha256
+    sbom = 'SBOM.cdx.json'
+    sbom_sha256 = $SbomSha256
     release_build_seconds = if ($null -ne $BuildTiming) { $BuildTiming.release_build_seconds } else { $null }
     telemetry = $false
     network_access = $false
 }
 [System.IO.File]::WriteAllText((Join-Path $PortableDir 'BUILD_MANIFEST.json'), (($InnerManifest | ConvertTo-Json -Depth 4) + "`n"), $Utf8NoBom)
 
-# Seal ZIP archive, emit .sha256 sidecar, and emit outer release_publish_v100\BUILD_MANIFEST.json (with zip_sha256 for 5-way parity!).
+# Seal ZIP archive, emit .sha256 sidecar, outer BUILD_MANIFEST.json, and consolidated SHA256SUMS.txt.
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path $PortableDir -DestinationPath $ZipPath -CompressionLevel Optimal
 $ZipSha256 = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -117,15 +151,27 @@ $OuterManifest = [PSCustomObject]@{
     zip_archive = $ZipFileName
     zip_bytes = $ZipBytes
     zip_sha256 = $ZipSha256
+    sbom = (Split-Path -Leaf $OuterSbomPath)
+    sbom_sha256 = $SbomSha256
     release_build_seconds = if ($null -ne $BuildTiming) { $BuildTiming.release_build_seconds } else { $null }
     telemetry = $false
     network_access = $false
 }
 [System.IO.File]::WriteAllText($RootManifestPath, (($OuterManifest | ConvertTo-Json -Depth 4) + "`n"), $Utf8NoBom)
 
+$ManifestSha256 = (Get-FileHash -Path $RootManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$ShaSumsPath = Join-Path $ReleaseDir 'SHA256SUMS.txt'
+$ShaSumsLines = @(
+    "$ZipSha256  $ZipFileName",
+    "$SbomSha256  $(Split-Path -Leaf $OuterSbomPath)",
+    "$ManifestSha256  BUILD_MANIFEST.json"
+)
+[System.IO.File]::WriteAllText($ShaSumsPath, (($ShaSumsLines -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
+
 Write-Host "[package] ZIP: $ZipFileName ($ZipBytes bytes)"
 Write-Host "[package] ZIP SHA-256: $ZipSha256"
 Write-Host "[package] EXE SHA-256: $ExeSha256"
+Write-Host "[package] SBOM SHA-256: $SbomSha256"
 
 # Sync version & SHA-256 into Scoop and Winget manifests (UTF-8 without BOM).
 $ScoopPath = Join-Path $RepoRoot 'packaging\clipaegis.json'
@@ -227,6 +273,7 @@ Get-ChildItem -Path $PortableDir -Recurse -File -Force | ForEach-Object {
     $FilesToScan += $_.FullName
 }
 $FilesToScan += $RootManifestPath
+$FilesToScan += $OuterSbomPath
 $FilesToScan = $FilesToScan | Sort-Object -Unique
 
 Write-Host "[pii-scan] Scanning $($FilesToScan.Count) files (including clipaegis.exe) for ASCII + UTF-16LE host identifiers..."

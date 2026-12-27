@@ -1181,67 +1181,64 @@ fn is_card_neighbor_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '/' | '.') || decimal_digit_value(ch).is_some()
 }
 
-fn scan_credit_cards(text: &str) -> Vec<(usize, usize)> {
-    if !has_at_least_n_digits(text, 13) {
-        return Vec::new();
-    }
+fn is_card_neighbor_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'.')
+}
 
+fn scan_credit_cards_ascii(bytes: &[u8]) -> Vec<(usize, usize)> {
     let mut results = Vec::new();
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let n = chars.len();
+    let n = bytes.len();
     let mut i = 0usize;
 
     while i < n {
-        let (start_byte, ch) = chars[i];
-        if decimal_digit_value(ch).is_none() {
+        if !bytes[i].is_ascii_digit() {
             i += 1;
             continue;
         }
 
         // Reject if immediately preceded by identifier/path/UUID characters.
         if i > 0 {
-            let prev_ch = chars[i - 1].1;
-            if is_card_neighbor_char(prev_ch) {
-                while i < n && decimal_digit_value(chars[i].1).is_some() {
-                    i += 1;
-                }
-                continue;
-            }
-            if prev_ch == '-' && i >= 2 && is_card_neighbor_char(chars[i - 2].1) {
-                while i < n && decimal_digit_value(chars[i].1).is_some() {
+            let prev = bytes[i - 1];
+            if is_card_neighbor_byte(prev)
+                || (prev == b'-' && i >= 2 && is_card_neighbor_byte(bytes[i - 2]))
+            {
+                while i < n && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
                 continue;
             }
         }
 
-        let start_idx = i;
-        let mut digits: Vec<u8> = Vec::with_capacity(20);
-        let mut group_lengths: Vec<usize> = Vec::new();
+        let start_byte = i;
+        let mut digits = [0u8; 20];
+        let mut digit_count = 0usize;
         let mut cur_group_len = 0usize;
+        let mut groups_valid = true;
         let mut separator: Option<u8> = None;
-        let mut valid_format = true;
-        let mut last_digit_idx = i;
         let mut last_digit_end = start_byte;
 
         while i < n {
-            let (byte_pos, cur_ch) = chars[i];
-            if let Some(d) = decimal_digit_value(cur_ch) {
-                digits.push(d);
+            let b = bytes[i];
+            if b.is_ascii_digit() {
+                if digit_count < digits.len() {
+                    digits[digit_count] = b - b'0';
+                }
+                digit_count += 1;
                 cur_group_len += 1;
-                last_digit_idx = i;
-                last_digit_end = byte_pos + cur_ch.len_utf8();
+                last_digit_end = i + 1;
                 i += 1;
-            } else if let Some(sep_kind) = card_separator_kind(cur_ch) {
-                if i + 1 < n && decimal_digit_value(chars[i + 1].1).is_some() {
+            } else if matches!(b, b' ' | b'-') {
+                if i + 1 < n && bytes[i + 1].is_ascii_digit() {
                     if let Some(prev_sep) = separator {
-                        if prev_sep != sep_kind {
+                        if prev_sep != b {
                             break;
                         }
                     } else {
-                        separator = Some(sep_kind);
+                        separator = Some(b);
                     }
-                    group_lengths.push(cur_group_len);
+                    if !(3..=6).contains(&cur_group_len) {
+                        groups_valid = false;
+                    }
                     cur_group_len = 0;
                     i += 1;
                 } else {
@@ -1251,32 +1248,152 @@ fn scan_credit_cards(text: &str) -> Vec<(usize, usize)> {
                 break;
             }
         }
-        if cur_group_len > 0 {
-            group_lengths.push(cur_group_len);
+        if separator.is_some() && !(3..=6).contains(&cur_group_len) {
+            groups_valid = false;
         }
 
+        let mut valid_format = groups_valid && digit_count <= digits.len();
+
         // Reject if immediately followed by identifier/float/UUID continuation.
-        let next_idx = last_digit_idx + 1;
-        if next_idx < n {
-            let next_ch = chars[next_idx].1;
-            if is_card_neighbor_char(next_ch)
-                || (next_ch == '-'
-                    && next_idx + 1 < n
-                    && is_card_neighbor_char(chars[next_idx + 1].1))
+        if valid_format && last_digit_end < n {
+            let next = bytes[last_digit_end];
+            if is_card_neighbor_byte(next)
+                || (next == b'-'
+                    && last_digit_end + 1 < n
+                    && is_card_neighbor_byte(bytes[last_digit_end + 1]))
             {
                 valid_format = false;
             }
         }
 
-        if separator.is_some() && group_lengths.iter().any(|&glen| !(3..=6).contains(&glen)) {
-            valid_format = false;
-        }
-
-        if valid_format && has_valid_card_iin_and_length(&digits) && passes_luhn(&digits) {
+        if valid_format
+            && has_valid_card_iin_and_length(&digits[..digit_count])
+            && passes_luhn(&digits[..digit_count])
+        {
             results.push((start_byte, last_digit_end));
         }
 
-        i = (last_digit_idx + 1).max(start_idx + 1);
+        i = last_digit_end.max(start_byte + 1);
+    }
+
+    results
+}
+
+fn scan_credit_cards(text: &str) -> Vec<(usize, usize)> {
+    if !has_at_least_n_digits(text, 13) {
+        return Vec::new();
+    }
+    if text.is_ascii() {
+        return scan_credit_cards_ascii(text.as_bytes());
+    }
+
+    let mut results = Vec::new();
+    let len = text.len();
+    let mut pos = 0usize;
+
+    while pos < len {
+        let Some(ch) = text[pos..].chars().next() else {
+            break;
+        };
+        if decimal_digit_value(ch).is_none() {
+            pos += ch.len_utf8();
+            continue;
+        }
+
+        // Reject if immediately preceded by identifier/path/UUID characters.
+        let mut prev_chars = text[..pos].chars().rev();
+        if let Some(prev_ch) = prev_chars.next() {
+            let blocked_left = is_card_neighbor_char(prev_ch)
+                || (prev_ch == '-' && prev_chars.next().is_some_and(is_card_neighbor_char));
+            if blocked_left {
+                while pos < len {
+                    let Some(c) = text[pos..].chars().next() else {
+                        break;
+                    };
+                    if decimal_digit_value(c).is_some() {
+                        pos += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+
+        let start_byte = pos;
+        let mut digits = [0u8; 20];
+        let mut digit_count = 0usize;
+        let mut cur_group_len = 0usize;
+        let mut groups_valid = true;
+        let mut separator: Option<u8> = None;
+        let mut last_digit_end = start_byte;
+
+        while pos < len {
+            let Some(cur_ch) = text[pos..].chars().next() else {
+                break;
+            };
+            let cur_len = cur_ch.len_utf8();
+            if let Some(d) = decimal_digit_value(cur_ch) {
+                if digit_count < digits.len() {
+                    digits[digit_count] = d;
+                }
+                digit_count += 1;
+                cur_group_len += 1;
+                last_digit_end = pos + cur_len;
+                pos = last_digit_end;
+            } else if let Some(sep_kind) = card_separator_kind(cur_ch) {
+                let after_sep = pos + cur_len;
+                if text[after_sep..]
+                    .chars()
+                    .next()
+                    .and_then(decimal_digit_value)
+                    .is_some()
+                {
+                    if let Some(prev_sep) = separator {
+                        if prev_sep != sep_kind {
+                            break;
+                        }
+                    } else {
+                        separator = Some(sep_kind);
+                    }
+                    if !(3..=6).contains(&cur_group_len) {
+                        groups_valid = false;
+                    }
+                    cur_group_len = 0;
+                    pos = after_sep;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if separator.is_some() && !(3..=6).contains(&cur_group_len) {
+            groups_valid = false;
+        }
+
+        let mut valid_format = groups_valid && digit_count <= digits.len();
+
+        // Reject if immediately followed by identifier/float/UUID continuation.
+        if valid_format && last_digit_end < len {
+            let mut next_chars = text[last_digit_end..].chars();
+            if let Some(next_ch) = next_chars.next() {
+                if is_card_neighbor_char(next_ch)
+                    || (next_ch == '-' && next_chars.next().is_some_and(is_card_neighbor_char))
+                {
+                    valid_format = false;
+                }
+            }
+        }
+
+        if valid_format
+            && has_valid_card_iin_and_length(&digits[..digit_count])
+            && passes_luhn(&digits[..digit_count])
+        {
+            results.push((start_byte, last_digit_end));
+        }
+
+        pos = last_digit_end.max(start_byte + ch.len_utf8());
     }
 
     results
@@ -1404,26 +1521,91 @@ fn scan_otp_6digit(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
-pub(crate) fn build_masked_preview(raw: &str) -> String {
-    let chars: Vec<char> = raw.chars().take(12).collect();
-    let total_chars = raw.chars().count();
-    if total_chars <= 8 {
-        return "******".to_string();
-    }
-    if total_chars <= 16 {
-        let head: String = chars.iter().take(3).collect();
-        return format!("{head}***");
+/// Builds a non-disclosing masked preview for UI alert banners.
+///
+/// Only well-known static, public vendor prefixes (carrying zero secret entropy)
+/// are preserved; prefixless keys, BIP-39 seed phrases (whose first 4 characters
+/// uniquely identify word #1), payment card digits, and auth headers return `"[REDACTED]"`.
+pub(crate) fn build_masked_preview_for_rule(rule_id: &str, raw: &str) -> String {
+    if rule_id == "DB_URI_CREDENTIALS" || rule_id == "URL_BASIC_AUTH_CREDENTIALS" {
+        if let Some(idx) = raw.find("://") {
+            let scheme = &raw[..idx + 3];
+            return format!("{scheme}***");
+        }
+        return "[REDACTED]".to_string();
     }
 
-    // Show recognizable vendor prefix up to `-` or `_` (capped at 8 chars) + `***`.
-    let mut prefix_len = 5usize;
-    for (idx, &ch) in chars.iter().take(9).enumerate() {
-        if ch == '-' || ch == '_' || ch == '.' {
-            prefix_len = idx + 1;
+    if matches!(
+        rule_id,
+        "BIP39_SEED_PHRASE"
+            | "CREDIT_CARD_LUHN"
+            | "AUTH_BEARER_BASIC_HEADER"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "OTP_CONTEXTUAL_CODE"
+    ) {
+        return "[REDACTED]".to_string();
+    }
+
+    const PUBLIC_VENDOR_PREFIXES: &[&str] = &[
+        "-----BEGIN ",
+        "github_pat_",
+        "sk-svcacct-",
+        "sk-admin-",
+        "sk-proj-",
+        "sk-ant-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "pk_live_",
+        "pk_test_",
+        "whsec_",
+        "glpat-",
+        "gldt-",
+        "glrt-",
+        "gloas-",
+        "glft-",
+        "dop_v1_",
+        "doo_v1_",
+        "dor_v1_",
+        "pypi-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "npm_",
+        "hf_",
+        "gsk_",
+        "xai-",
+        "pplx-",
+        "r8_",
+        "AIza",
+        "ya29.",
+        "AKIA",
+        "ASIA",
+        "AGPA",
+        "AIDA",
+        "AROA",
+        "AIPA",
+        "ANPA",
+        "ANVA",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "SG.",
+        "eyJ",
+    ];
+
+    for prefix in PUBLIC_VENDOR_PREFIXES {
+        if raw.starts_with(prefix) {
+            return format!("{prefix}***");
         }
     }
-    let head: String = chars.iter().take(prefix_len.min(8)).collect();
-    format!("{head}***")
+
+    "[REDACTED]".to_string()
 }
 
 #[derive(Clone)]
@@ -2021,14 +2203,7 @@ pub(crate) fn scan_secrets_impl(text: &str) -> Vec<SecretMatch> {
         .into_iter()
         .map(|m| {
             let raw_slice = &text[m.start..m.end];
-            let preview =
-                if m.rule_id == "DB_URI_CREDENTIALS" || m.rule_id == "URL_BASIC_AUTH_CREDENTIALS" {
-                    let scheme_end = raw_slice.find("://").map_or(0, |i| i + 3);
-                    let head: String = raw_slice.chars().take(scheme_end.max(4)).collect();
-                    format!("{head}***")
-                } else {
-                    build_masked_preview(raw_slice)
-                };
+            let preview = build_masked_preview_for_rule(m.rule_id, raw_slice);
             SecretMatch {
                 rule_id: m.rule_id.to_string(),
                 category: m.category.to_string(),

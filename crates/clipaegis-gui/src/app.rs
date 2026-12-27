@@ -754,7 +754,7 @@ impl ClipAegisApp {
             }
             ClipAction::CopyOcr => {
                 let ocr_text = entry.ocr_text.clone().unwrap_or_else(|| entry.text.clone());
-                match write_clipboard_text(&ocr_text, true, false) {
+                match write_clipboard_text(&ocr_text, true, true) {
                     Ok(_) => {
                         let msg = if ar {
                             "تم نسخ النص المستخرج من الصورة".to_owned()

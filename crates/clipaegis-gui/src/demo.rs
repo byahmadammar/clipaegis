@@ -24,6 +24,15 @@ pub struct SecretShieldBanner {
     pub remaining_secs: u64,
 }
 
+impl Drop for SecretShieldBanner {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.rule_name.zeroize();
+        self.masked_preview.zeroize();
+        self.source_app.zeroize();
+    }
+}
+
 /// Filter tabs for the clip feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipFilter {

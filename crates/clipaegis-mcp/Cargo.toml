@@ -10,7 +10,6 @@ description = "Mandatory-redacted dual-framing JSON-RPC 2.0 MCP server for ClipA
 [dependencies]
 clipaegis-crypto.workspace = true
 clipaegis-guard.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
