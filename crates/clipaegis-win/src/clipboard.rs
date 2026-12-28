@@ -579,8 +579,10 @@ fn strict_png_limits() -> image::Limits {
 pub(crate) fn decode_png_clipboard(
     png_bytes: Vec<u8>,
 ) -> Result<(u32, u32, Vec<u8>, Vec<u8>), WinError> {
+    // Ensure raw clipboard PNG bytes are zeroized on any validation/decode error return.
+    let mut png_bytes = zeroize::Zeroizing::new(png_bytes);
     let mut dim_reader =
-        image::ImageReader::with_format(Cursor::new(&png_bytes), image::ImageFormat::Png);
+        image::ImageReader::with_format(Cursor::new(png_bytes.as_slice()), image::ImageFormat::Png);
     dim_reader.limits(strict_png_limits());
     let (width, height) = dim_reader
         .into_dimensions()
@@ -601,7 +603,7 @@ pub(crate) fn decode_png_clipboard(
     }
 
     let mut reader =
-        image::ImageReader::with_format(Cursor::new(&png_bytes), image::ImageFormat::Png);
+        image::ImageReader::with_format(Cursor::new(png_bytes.as_slice()), image::ImageFormat::Png);
     reader.limits(strict_png_limits());
     let img = reader
         .decode()
@@ -611,7 +613,12 @@ pub(crate) fn decode_png_clipboard(
     if dec_w != width || dec_h != height {
         return Err(WinError("PNG decoded dimensions mismatch IHDR".into()));
     }
-    Ok((width, height, rgba_img.into_raw(), png_bytes))
+    Ok((
+        width,
+        height,
+        rgba_img.into_raw(),
+        std::mem::take(&mut *png_bytes),
+    ))
 }
 
 /// Reads the current Windows clipboard snapshot with self-write loop prevention,

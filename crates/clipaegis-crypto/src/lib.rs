@@ -702,13 +702,11 @@ impl Vault {
         self.config.incognito_paused
     }
 
-    /// Increments `blocked_secrets_count` in `config.json` without touching `vault.aegis`.
+    /// Increments `blocked_secrets_count` strictly in RAM with `0` disk writes
+    /// (neither `vault.aegis` nor `config.json` is written on secret interception).
     pub fn record_blocked_secret(&mut self) -> Result<u64, VaultError> {
         self.ensure_not_read_only()?;
-        let mut next_cfg = self.config.clone();
-        next_cfg.blocked_secrets_count = next_cfg.blocked_secrets_count.saturating_add(1);
-        self.save_config_value(&next_cfg)?;
-        self.config = next_cfg;
+        self.config.blocked_secrets_count = self.config.blocked_secrets_count.saturating_add(1);
         Ok(self.config.blocked_secrets_count)
     }
 
@@ -1495,11 +1493,17 @@ mod tests {
         assert!(vault.entries().is_empty());
         assert!(!dir.path().join("vault.aegis").exists());
 
+        let cfg_before = fs::read(dir.path().join("config.json")).expect("config after incognito");
         let c1 = vault.record_blocked_secret().expect("record secret 1");
         let c2 = vault.record_blocked_secret().expect("record secret 2");
         assert_eq!(c1, 1);
         assert_eq!(c2, 2);
         assert!(!dir.path().join("vault.aegis").exists());
+        assert_eq!(
+            fs::read(dir.path().join("config.json")).expect("config after blocked secrets"),
+            cfg_before,
+            "record_blocked_secret must perform 0 disk writes to config.json"
+        );
     }
 
     #[test]

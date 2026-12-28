@@ -137,7 +137,7 @@ Add a corresponding `RegexRuleSpec` entry in `REGEX_SPECS` (or a dedicated struc
 
 ### 3. Verify Redaction & Masked Preview Behavior
 
-- Confirm `build_masked_preview` in `crates/clipaegis-guard/src/detectors.rs` reveals at most a short vendor prefix (`prefix***` or `******`) and never leaks secret entropy.
+- Confirm `build_masked_preview_for_rule` in `crates/clipaegis-guard/src/detectors.rs` reveals only a well-known public vendor prefix (`prefix***`) or `[REDACTED]`, and never leaks secret entropy.
 - If the rule should redact only a sub-span (such as the password component of a URI), update the targeted masking logic in `crates/clipaegis-guard/src/sanitize.rs` and confirm `scan_secrets` returns empty on the redacted output.
 
 ### 4. Add Tests & Update Catalog Assertions

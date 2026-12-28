@@ -41,15 +41,15 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 2. Strict Clippy lint gate (-D warnings)
-Write-Host "[build] Running cargo clippy --workspace --all-targets --offline -- -D warnings..."
-cargo clippy --workspace --all-targets --offline -- -D warnings
+Write-Host "[build] Running cargo clippy --workspace --all-targets --locked --offline -- -D warnings..."
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 if ($LASTEXITCODE -ne 0) {
     throw "cargo clippy failed (exit $LASTEXITCODE)"
 }
 
 # 3. Transitive license compliance gate (0 GPL / LGPL / AGPL / SSPL / BUSL)
 Write-Host "[build] Auditing transitive dependency licenses..."
-$MetadataRaw = cargo metadata --format-version 1 --offline
+$MetadataRaw = cargo metadata --format-version 1 --locked --offline
 if ($LASTEXITCODE -ne 0) {
     throw "cargo metadata failed (exit $LASTEXITCODE)"
 }
@@ -81,7 +81,7 @@ Write-Host "[build] License audit passed ($($Metadata.packages.Count) packages v
 # 4. Timed Release Binary Build (x86_64-pc-windows-msvc)
 Write-Host "[build] Building release binary (x86_64-pc-windows-msvc, -j 10)..."
 $ReleaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
-cargo build --release --target x86_64-pc-windows-msvc --offline -j 10
+cargo build --release --target x86_64-pc-windows-msvc --locked --offline -j 10
 $BuildExit = $LASTEXITCODE
 $ReleaseTimer.Stop()
 if ($BuildExit -ne 0) {
@@ -97,7 +97,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $ManifestJsonPath = Join-Path $OutDir 'test_binaries_manifest.json'
 $BuildInfoPath = Join-Path $OutDir 'build_timing.json'
 
-$JsonLines = cargo test --workspace --target x86_64-pc-windows-msvc --no-run --offline --message-format=json -j 10
+$JsonLines = cargo test --workspace --target x86_64-pc-windows-msvc --no-run --locked --offline --message-format=json -j 10
 if ($LASTEXITCODE -ne 0) {
     throw "cargo test --no-run failed (exit $LASTEXITCODE)"
 }

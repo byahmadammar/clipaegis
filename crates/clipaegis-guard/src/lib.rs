@@ -1485,6 +1485,58 @@ mod tests {
     }
 
     #[test]
+    fn stack_card_scanner_large_json_and_bounded_fuzzy_regression() {
+        // 1. Over-long digit run (>20 digits) must not match or panic, while adjacent valid
+        // ASCII and Arabic-Indic credit cards are still detected at exact UTF-8 boundaries.
+        let text = concat!(
+            "trace=123456789012345678901234567890 ",
+            "card1: 4532-0151-1283-0366 ",
+            "بطاقة: ٤٥٣٢\u{00A0}٠١٥١\u{00A0}١٢٨٣\u{00A0}٠٣٦٦ ",
+            "id=abc-4532-0151-1283-0366 ",
+            "ver=4532-0151-1283-0366.1"
+        );
+        let hits = scan_secrets(text);
+        let card_hits: Vec<&SecretMatch> = hits
+            .iter()
+            .filter(|m| m.rule_id == "CREDIT_CARD_LUHN")
+            .collect();
+        assert_eq!(
+            card_hits.len(),
+            2,
+            "expected exact ASCII + Arabic card hits: {card_hits:?}"
+        );
+        assert_eq!(
+            &text[card_hits[0].byte_range.0..card_hits[0].byte_range.1],
+            "4532-0151-1283-0366"
+        );
+        assert_eq!(
+            &text[card_hits[1].byte_range.0..card_hits[1].byte_range.1],
+            "٤٥٣٢\u{00A0}٠١٥١\u{00A0}١٢٨٣\u{00A0}٠٣٦٦"
+        );
+
+        // 2. Large valid JSON payload classifies as code without DOM allocation; invalid JSON does not.
+        let mut large_json = String::from("{\"entries\":[");
+        for i in 0..500 {
+            if i > 0 {
+                large_json.push(',');
+            }
+            large_json.push_str(&format!("{{\"id\":{i},\"label\":\"item_{i}\"}}"));
+        }
+        large_json.push_str("]}");
+        assert_eq!(classify_text_kind(&large_json), "code");
+        assert_eq!(classify_text_kind("{not valid json: ]"), "text");
+
+        // 3. Large candidate (>2048 chars) fuzzy search matches prefix region and rejects beyond cap.
+        let long_candidate = format!("alpha_beta_gamma {}", "z".repeat(4000));
+        assert!(search_score("abg", &long_candidate).is_some());
+        assert!(search_score("xyz", &long_candidate).is_none());
+
+        // 4. Repeated identical BIP-39 word (12x) is rejected while 2+ distinct words are accepted.
+        let repeated = "abandon ".repeat(12);
+        assert!(scan_secrets(repeated.trim()).is_empty());
+    }
+
+    #[test]
     #[ignore = "micro-benchmark; run with `cargo test -p clipaegis-guard --release perf_benchmark_guard_pipeline -- --ignored --nocapture`"]
     fn perf_benchmark_guard_pipeline() {
         use std::time::Instant;
@@ -1557,5 +1609,59 @@ mod tests {
             median(redact_secret_ms),
             median(scan_large_ms),
         );
+    }
+
+    #[test]
+    fn masked_preview_never_discloses_bip39_words_or_secret_entropy() {
+        // 1. BIP-39 mnemonic: first 4 characters uniquely identify word #1, so preview must be [REDACTED].
+        let mnemonic =
+            "abandon ability able about above absent absorb abstract absurd abuse access accident";
+        let bip_hits = scan_secrets(mnemonic);
+        assert!(bip_hits.iter().any(|h| h.rule_id == "BIP39_SEED_PHRASE"));
+        for hit in &bip_hits {
+            assert_eq!(hit.masked_preview, "[REDACTED]");
+            assert!(!hit.masked_preview.contains("aban"));
+        }
+
+        // 2. Payment card: preview must not reveal leading PAN digits.
+        let card_hits = scan_secrets("card: 4532-0151-1283-0366");
+        assert!(card_hits.iter().any(|h| h.rule_id == "CREDIT_CARD_LUHN"));
+        for hit in &card_hits {
+            assert_eq!(hit.masked_preview, "[REDACTED]");
+            assert!(!hit.masked_preview.contains("4532"));
+        }
+
+        // 3. Prefixless AWS secret key & Basic auth header: zero raw secret bytes in preview.
+        let aws_secret = join_parts(&[
+            "aws_secret_access_key = ",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYSynthKey99",
+        ]);
+        let aws_hits = scan_secrets(&aws_secret);
+        assert!(!aws_hits.is_empty());
+        for hit in &aws_hits {
+            assert_eq!(hit.masked_preview, "[REDACTED]");
+            assert!(!hit.masked_preview.contains("wJal"));
+        }
+
+        let auth_hdr = "Authorization: Basic dXNlcjpzeW50aGV0aWNfcGFzc3dvcmQ=";
+        let auth_hits = scan_secrets(auth_hdr);
+        assert!(!auth_hits.is_empty());
+        for hit in &auth_hits {
+            assert_eq!(hit.masked_preview, "[REDACTED]");
+            assert!(!hit.masked_preview.contains("dXNl"));
+        }
+
+        // 4. Vendor-prefixed key preserves ONLY the static public prefix (zero secret entropy chars).
+        let openai_key = join_parts(&["sk", "-proj-", "A9xK2mP7qR4tV8wZ1b", "N5cM3jH6gF0dS2L8pQ"]);
+        let oai_hits = scan_secrets(&openai_key);
+        assert_eq!(oai_hits.len(), 1);
+        assert_eq!(oai_hits[0].masked_preview, "sk-proj-***");
+        assert!(!oai_hits[0].masked_preview.contains("A9xK"));
+
+        // 5. DB URI shows scheme only.
+        let db_hits = scan_secrets("postgres://synth_user:SynthPass99@db.example:5432/app");
+        assert!(!db_hits.is_empty());
+        assert_eq!(db_hits[0].masked_preview, "postgres://***");
+        assert!(!db_hits[0].masked_preview.contains("synth_user"));
     }
 }

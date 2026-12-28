@@ -113,7 +113,9 @@ pub fn restore_focus_and_autopaste(
 ) -> Result<Duration, WinError> {
     let started = Instant::now();
 
-    write_clipboard_text(text_to_paste, true, false)?;
+    // Stamp OS clipboard history / cloud-sync exclusion formats so decrypted vault clips
+    // are never archived into Windows Clipboard History (`Win+V`) or Microsoft Cloud Clipboard.
+    write_clipboard_text(text_to_paste, true, true)?;
 
     if let Some(raw_hwnd) = target_hwnd.filter(|&h| h != 0) {
         let hwnd = raw_hwnd as HWND;

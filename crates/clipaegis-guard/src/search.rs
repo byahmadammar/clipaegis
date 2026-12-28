@@ -16,10 +16,10 @@ pub(crate) fn classify_text_kind_impl(text: &str) -> &'static str {
         return "link";
     }
 
-    // Valid JSON object or array check.
+    // Valid JSON object or array check without allocating a full DOM tree.
     if ((trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.contains(':'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.contains('{')))
-        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
     {
         return "code";
     }
@@ -221,6 +221,7 @@ fn fuzzy_subsequence_score(q_chars: &[char], c_chars: &[char]) -> Option<i64> {
 
     let mut best_score: Option<i64> = None;
     let mut search_from = 0usize;
+    let mut indices = vec![0usize; qlen];
 
     while search_from + qlen <= search_cap {
         // Forward scan to find the end of a subsequence match.
@@ -241,7 +242,6 @@ fn fuzzy_subsequence_score(q_chars: &[char], c_chars: &[char]) -> Option<i64> {
 
         // Backward tighten from `end_idx` to locate the tightest window `[start_idx..=end_idx]`.
         let mut rev_qi = qlen;
-        let mut indices = vec![0usize; qlen];
         let mut ci = end_idx + 1;
         while ci > search_from && rev_qi > 0 {
             ci -= 1;
@@ -395,7 +395,7 @@ pub(crate) fn search_score_impl(query: &str, candidate: &str) -> Option<i64> {
 
     // 5. Ordered character-subsequence fuzzy match with compactness threshold.
     let q_compact: Vec<char> = q.chars().filter(|&ch| ch != ' ').collect();
-    let c_chars: Vec<char> = c.chars().collect();
+    let c_chars: Vec<char> = c.chars().take(2048).collect();
     fuzzy_subsequence_score(&q_compact, &c_chars)
 }
 
