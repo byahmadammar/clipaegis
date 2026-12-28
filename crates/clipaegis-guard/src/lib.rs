@@ -1663,5 +1663,386 @@ mod tests {
         assert!(!db_hits.is_empty());
         assert_eq!(db_hits[0].masked_preview, "postgres://***");
         assert!(!db_hits[0].masked_preview.contains("synth_user"));
+
+        // 6. OTP_6DIGIT returns [REDACTED] without disclosing digits.
+        let otp_hits = scan_secrets("Your 2FA code is 482-910");
+        assert_eq!(otp_hits.len(), 1);
+        assert_eq!(otp_hits[0].rule_id, "OTP_6DIGIT");
+        assert_eq!(otp_hits[0].masked_preview, "[REDACTED]");
+    }
+
+    #[test]
+    fn audit_sf1_placeholder_substring_bypasses_are_closed() {
+        let sf1_pocs = [
+            (
+                "OPENAI_PROJECT_KEY",
+                join_parts(&[
+                    "sk",
+                    "-proj-",
+                    "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ",
+                    "_example",
+                ]),
+            ),
+            (
+                "ANTHROPIC_API_KEY",
+                join_parts(&[
+                    "sk",
+                    "-ant-api03-",
+                    "K8mP2vX9qL4nR7tY1wZ5bC3jF6hG0dS8aE2u",
+                    "-redacted",
+                ]),
+            ),
+            (
+                "AUTH_BEARER_BASIC_HEADER",
+                join_parts(&[
+                    "Authorization: Bearer ",
+                    "opaqueRealProdToken9876543210example",
+                ]),
+            ),
+            (
+                "DB_URI_CREDENTIALS",
+                join_parts(&[
+                    "postgres://admin:",
+                    "S3cr3tP@ssExample99",
+                    "@prod.db.internal:5432/app",
+                ]),
+            ),
+            (
+                "DB_URI_CREDENTIALS",
+                join_parts(&[
+                    "postgres://admin:",
+                    "{S3cr3tP4ss!99",
+                    "@prod.db.internal:5432/app",
+                ]),
+            ),
+            (
+                "DB_URI_CREDENTIALS",
+                join_parts(&[
+                    "postgres://admin:",
+                    "$P4SSW0RD_2026",
+                    "@prod.db.internal:5432/app",
+                ]),
+            ),
+        ];
+
+        for (expected_rule, sample) in &sf1_pocs {
+            let hits = scan_secrets(sample);
+            assert!(
+                hits.iter().any(|h| h.rule_id == *expected_rule),
+                "SF-1 PoC bypassed {expected_rule}: sample={sample:?}, hits={hits:?}"
+            );
+            let scrubbed = sanitize_and_redact(sample);
+            assert!(
+                scan_secrets(&scrubbed).is_empty(),
+                "SF-1 PoC left residual secret after redact: {scrubbed:?}"
+            );
+        }
+
+        // Canonical AWS fixtures & exact balanced templates must still remain 0-FP benign.
+        for benign in [
+            join_parts(&["AKIA", "IOSFODNN7", "EXAMPLE"]),
+            join_parts(&[
+                "aws_secret_access_key = ",
+                "wJalrXUtnFEMI/K7MDENG/",
+                "bPxRfiCYEXAMPLEKEY",
+            ]),
+            "postgres://admin:${DB_PASS}@prod.db.internal:5432/app".to_string(),
+            "postgres://admin:{password}@prod.db.internal:5432/app".to_string(),
+            "postgres://admin:<password>@prod.db.internal:5432/app".to_string(),
+            "postgres://admin:$DB_PASS@prod.db.internal:5432/app".to_string(),
+            "Authorization: Bearer <token>".to_string(),
+        ] {
+            assert!(
+                scan_secrets(&benign).is_empty(),
+                "false positive on benign template/fixture: {benign:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_sf2_private_key_redacted_poisoning_bypasses_are_closed() {
+        let rsa_hdr = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+        let rsa_ftr = ["-----END ", "RSA PRIVATE KEY-----"].concat();
+        let rsa_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+
+        // 1. Unclosed RSA BEGIN + [REDACTED:x] before a real RSA private key
+        let pem_poison = format!("{rsa_hdr}\n[REDACTED:x]\n{rsa_hdr}\n{rsa_body}\n{rsa_ftr}");
+        let pem_hits = scan_secrets(&pem_poison);
+        assert!(
+            pem_hits.iter().any(|h| h.rule_id == "PEM_PRIVATE_KEY"),
+            "SF-2 PEM poisoning bypassed firewall: {pem_hits:?}"
+        );
+        let pem_redacted = sanitize_and_redact(&pem_poison);
+        assert!(
+            !pem_redacted.contains(rsa_body),
+            "RSA key leaked: {pem_redacted}"
+        );
+        assert!(scan_secrets(&pem_redacted).is_empty());
+
+        // 2. [REDACTED:x] injected inside a single PEM block alongside real key bytes
+        let inline_poison = format!("{rsa_hdr}\n[REDACTED:x]\n{rsa_body}\n{rsa_ftr}");
+        assert!(!scan_secrets(&inline_poison).is_empty());
+        assert!(!sanitize_and_redact(&inline_poison).contains(rsa_body));
+
+        // 3. Unclosed OpenSSH BEGIN + [REDACTED:x] before real OpenSSH key
+        let ssh_hdr = ["-----BEGIN ", "OPENSSH PRIVATE KEY-----"].concat();
+        let ssh_ftr = ["-----END ", "OPENSSH PRIVATE KEY-----"].concat();
+        let ssh_body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB";
+        let ssh_poison = format!("{ssh_hdr}\n[REDACTED:x]\n{ssh_hdr}\n{ssh_body}\n{ssh_ftr}");
+        assert!(scan_secrets(&ssh_poison)
+            .iter()
+            .any(|h| h.rule_id == "SSH_PUTTY_PRIVATE_KEY"));
+        assert!(!sanitize_and_redact(&ssh_poison).contains(ssh_body));
+
+        // 4. Unclosed PuTTY header + [REDACTED:x] before real PuTTY key
+        let putty_poison = [
+            "PuTTY-User-Key-File-3: ssh-rsa",
+            "[REDACTED:x]",
+            "PuTTY-User-Key-File-3: ssh-rsa",
+            "Encryption: none",
+            "Private-Lines: 1",
+            "SECRET_PUTTY_PRIVATE_MATERIAL_0123456789ABCDEF",
+            "Private-MAC: deadbeef0123456789abcdef0123456789abcdef",
+        ]
+        .join("\n");
+        assert!(scan_secrets(&putty_poison)
+            .iter()
+            .any(|h| h.rule_id == "SSH_PUTTY_PRIVATE_KEY"));
+        let putty_redacted = sanitize_and_redact(&putty_poison);
+        assert!(!putty_redacted.contains("SECRET_PUTTY_PRIVATE_MATERIAL"));
+        assert!(scan_secrets(&putty_redacted).is_empty());
+
+        // 5. GCP service account JSON private_key with [REDACTED:x] injected before key material
+        let gcp_poison = format!(
+            "{{\"type\":\"service_account\",\"private_key\":\"{}\\n[REDACTED:x]\\n{}\\n{}\\n\"}}",
+            ["-----BEGIN ", "PRIVATE KEY-----"].concat(),
+            rsa_body,
+            ["-----END ", "PRIVATE KEY-----"].concat()
+        );
+        assert!(scan_secrets(&gcp_poison)
+            .iter()
+            .any(|h| h.rule_id == "GCP_SERVICE_ACCOUNT_KEY"));
+        let gcp_redacted = sanitize_and_redact(&gcp_poison);
+        assert!(!gcp_redacted.contains(rsa_body));
+        assert!(scan_secrets(&gcp_redacted).is_empty());
+
+        // 6. Pure placeholder block with zero key material must remain benign (0 FP)
+        let pure_placeholder = format!("{rsa_hdr}\n[REDACTED:PEM_PRIVATE_KEY]\n{rsa_ftr}");
+        assert!(
+            scan_secrets(&pure_placeholder).is_empty(),
+            "pure redacted PEM placeholder should not trigger"
+        );
+
+        // 7. GCP JSON private_key with trailing key material AFTER first -----END PRIVATE KEY-----
+        let gcp_trailing = format!(
+            "{{\"private_key\": \"{}\\n[REDACTED:X]\\n{}\\n{}\"}}",
+            ["-----BEGIN ", "PRIVATE KEY-----"].concat(),
+            ["-----END ", "PRIVATE KEY-----"].concat(),
+            rsa_body
+        );
+        let gcp_trailing_hits = scan_secrets(&gcp_trailing);
+        assert!(
+            gcp_trailing_hits
+                .iter()
+                .any(|h| h.rule_id == "GCP_SERVICE_ACCOUNT_KEY"),
+            "SF-2 GCP trailing-material bypass missed: {gcp_trailing_hits:?}"
+        );
+        let gcp_trailing_redacted = sanitize_and_redact(&gcp_trailing);
+        assert!(
+            !gcp_trailing_redacted.contains(rsa_body),
+            "GCP trailing key leaked: {gcp_trailing_redacted}"
+        );
+        assert!(scan_secrets(&gcp_trailing_redacted).is_empty());
+
+        // 8. PGP / PEM private key containing a 5-hyphen armor comment (`----- prod backup -----`)
+        let pgp_dashed_comment = format!(
+            "{}\nComment: ----- prod backup -----\n\nlQdGBGZ1{rsa_body}\n{}",
+            ["-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"].concat(),
+            ["-----END ", "PGP PRIVATE KEY BLOCK-----"].concat()
+        );
+        let pgp_hits = scan_secrets(&pgp_dashed_comment);
+        assert!(
+            pgp_hits.iter().any(|h| h.rule_id == "PEM_PRIVATE_KEY"),
+            "SF-2 5-hyphen armor comment bypassed PEM_PRIVATE_KEY: {pgp_hits:?}"
+        );
+        let pgp_redacted = sanitize_and_redact(&pgp_dashed_comment);
+        assert!(!pgp_redacted.contains(rsa_body));
+        assert!(scan_secrets(&pgp_redacted).is_empty());
+    }
+
+    #[test]
+    fn audit_sf5_sf6_sf7_sf8_bypasses_and_sanitizer_hardening() {
+        let key_body = "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ";
+
+        // 1. Base64-encoded OpenAI key (Kubernetes Secret YAML)
+        // Base64("sk-proj-A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ")
+        let k8s_yaml =
+            "OPENAI_API_KEY: c2stcHJvai1BOXhLMm1QN3FSNHRWOHdaMWJONWNNM2pINmdGMGRTMkw4cFE=";
+        let b64_hits = scan_secrets(k8s_yaml);
+        assert!(
+            b64_hits.iter().any(|h| h.rule_id == "OPENAI_PROJECT_KEY"),
+            "Base64 K8s secret bypassed firewall: {b64_hits:?}"
+        );
+        let b64_scrubbed = sanitize_and_redact(k8s_yaml);
+        assert!(!b64_scrubbed.contains("c2stcHJvai1"));
+        assert!(scan_secrets(&b64_scrubbed).is_empty());
+
+        // 2. PowerShell backtick line continuation
+        let ps_split = format!("$k = \"sk-proj-`\n{key_body}\"");
+        assert!(
+            scan_secrets(&ps_split)
+                .iter()
+                .any(|h| h.rule_id == "OPENAI_PROJECT_KEY"),
+            "PowerShell backtick split bypassed firewall"
+        );
+        assert!(!sanitize_and_redact(&ps_split).contains(key_body));
+
+        // 3. URL percent-encoding (%2D -> '-')
+        let url_enc = format!("https://api.internal/?key=sk%2Dproj%2D{key_body}");
+        assert!(
+            scan_secrets(&url_enc)
+                .iter()
+                .any(|h| h.rule_id == "OPENAI_PROJECT_KEY"),
+            "URL percent-encoded secret bypassed firewall"
+        );
+        assert!(!sanitize_and_redact(&url_enc).contains(key_body));
+
+        // 4. Cyrillic U+04BB ('һ') and Mathematical Bold ("𝐬𝐤-proj-...")
+        let cyr_h = "\u{04BB}f_AbCdEfGhIjKlMnOpQrStUvWxYz01234567";
+        assert!(
+            scan_secrets(cyr_h)
+                .iter()
+                .any(|h| h.rule_id == "HUGGINGFACE_TOKEN"),
+            "Cyrillic U+04BB bypassed HUGGINGFACE_TOKEN"
+        );
+        let math_bold = format!("\u{1D42C}\u{1D424}-proj-{key_body}");
+        assert!(
+            scan_secrets(&math_bold)
+                .iter()
+                .any(|h| h.rule_id == "OPENAI_PROJECT_KEY"),
+            "Mathematical Bold bypassed OPENAI_PROJECT_KEY"
+        );
+        assert!(!sanitize_and_redact(&math_bold).contains(key_body));
+
+        // 5. AWS key followed by lowercase suffix + >64-char ghp_ token
+        let aws_suffix = ["AKIA", "IOSFODNN7REALKEY", "prod"].concat();
+        assert!(
+            scan_secrets(&aws_suffix)
+                .iter()
+                .any(|h| h.rule_id == "AWS_ACCESS_KEY_ID"),
+            "AKIA+lowercase suffix bypassed AWS_ACCESS_KEY_ID"
+        );
+        let long_ghp = format!("ghp_{}", "A1b2C3d4E5".repeat(7));
+        assert!(
+            scan_secrets(&long_ghp)
+                .iter()
+                .any(|h| h.rule_id == "GITHUB_PAT_CLASSIC"),
+            "70-char ghp_ token bypassed GITHUB_PAT_CLASSIC"
+        );
+
+        // 6. BIP-39 SHA-256 checksum sliding window, master prefix, multi-line JSON array,
+        //    pipe-delimited, and quoted numbered grids (exact span coverage without trailing char leak)
+        let valid_cs_with_arbitrary_prefix =
+            "zebra abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about hotel";
+        assert!(
+            scan_secrets(valid_cs_with_arbitrary_prefix)
+                .iter()
+                .any(|h| h.rule_id == "BIP39_SEED_PHRASE"),
+            "Checksum-valid BIP-39 inside arbitrary BIP-39 run bypassed firewall"
+        );
+        let master_prefix = "master abandon ability able about above absent absorb abstract absurd abuse access accident";
+        let multiline_json_array = "[\"abandon\",\n\"ability\",\n\"able\",\n\"about\",\n\"above\",\n\"absent\",\n\"absorb\",\n\"abstract\",\n\"absurd\",\n\"abuse\",\n\"access\",\n\"accident\"]";
+        let pipe_delimited =
+            "abandon|ability|able|about|above|absent|absorb|abstract|absurd|abuse|access|accident";
+        let quoted_numbered_multiline = [
+            "1.\"abandon\"",
+            "2.\"ability\"",
+            "3.\"able\"",
+            "4.\"about\"",
+            "5.\"above\"",
+            "6.\"absent\"",
+            "7.\"absorb\"",
+            "8.\"abstract\"",
+            "9.\"absurd\"",
+            "10.\"abuse\"",
+            "11.\"access\"",
+            "12.\"accident\"",
+        ]
+        .join("\n");
+        for sample in [
+            master_prefix,
+            multiline_json_array,
+            pipe_delimited,
+            quoted_numbered_multiline.as_str(),
+        ] {
+            assert!(
+                scan_secrets(sample)
+                    .iter()
+                    .any(|h| h.rule_id == "BIP39_SEED_PHRASE"),
+                "BIP-39 bypass missed: {sample:?}"
+            );
+            assert!(scan_secrets(&sanitize_and_redact(sample)).is_empty());
+        }
+        let quoted_redacted = sanitize_and_redact(&quoted_numbered_multiline);
+        assert_eq!(
+            quoted_redacted, "1.\"[REDACTED:BIP39_SEED_PHRASE]\"",
+            "quoted numbered BIP-39 left trailing character unredacted: {quoted_redacted:?}"
+        );
+
+        // 7. SF-6: ASCII NUL & ANSI CSI/OSC escape stripping in BOTH sanitize_and_redact AND scan_secrets
+        assert_eq!(sanitize_and_redact("hello\0world"), "helloworld");
+        assert_eq!(sanitize_and_redact("\x1b[31mALERT\x1b[0m"), "ALERT");
+        assert_eq!(sanitize_and_redact("\x1b]52;c;ZXZpbA==\x07safe"), "safe");
+
+        let ansi_csi_secret = format!("sk-proj-\x1b[31m{key_body}\x1b[0m");
+        assert!(
+            scan_secrets(&ansi_csi_secret)
+                .iter()
+                .any(|h| h.rule_id == "OPENAI_PROJECT_KEY"),
+            "ANSI CSI-split secret bypassed scan_secrets"
+        );
+        assert!(matches!(
+            inspect_clipboard_text(&ansi_csi_secret, Some("wt.exe"), false, None, None),
+            FirewallDecision::BlockSecret { .. }
+        ));
+        let ansi_osc_secret =
+            format!("sk-proj-\x1b]8;;https://example.invalid\x07{key_body}\x1b]8;;\x07");
+        assert!(
+            scan_secrets(&ansi_osc_secret)
+                .iter()
+                .any(|h| h.rule_id == "OPENAI_PROJECT_KEY"),
+            "ANSI OSC-split secret bypassed scan_secrets"
+        );
+        let unclosed_osc_secret = format!("\x1b]sk-proj-{key_body}");
+        assert!(
+            scan_secrets(&unclosed_osc_secret)
+                .iter()
+                .any(|h| h.rule_id == "OPENAI_PROJECT_KEY"),
+            "Unclosed OSC prefix hid secret from scan_secrets"
+        );
+
+        // 8. SF-7: 3-word spaced username on homoglyph path
+        let three_word_homoglyph = "C:\\Us\u{0435}rs\\Ahmed Ben Ammar\\notes.txt";
+        let scrubbed_3w = sanitize_and_redact(three_word_homoglyph);
+        assert!(
+            !scrubbed_3w.contains("Ahmed")
+                && !scrubbed_3w.contains("Ben")
+                && !scrubbed_3w.contains("Ammar"),
+            "3-word spaced username leaked: {scrubbed_3w:?}"
+        );
+        assert!(scrubbed_3w.contains("[USER]\\notes.txt"));
+
+        // 9. SF-8: Benign commerce/programming codes must not trigger OTP_6DIGIT
+        for benign_code in [
+            "product code 123456",
+            "coupon code 123456",
+            "postal_code 123456",
+            "postal-code 123456",
+        ] {
+            assert!(
+                scan_secrets(benign_code).is_empty(),
+                "false positive OTP on benign input: {benign_code:?}"
+            );
+        }
     }
 }

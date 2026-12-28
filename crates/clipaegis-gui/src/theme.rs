@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
@@ -31,13 +31,26 @@ pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF1, 0xF5, 0xF9);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x64, 0x74, 0x8B);
 
+/// Resolves the active Windows Fonts directory via `%WINDIR%\Fonts` or `%SystemRoot%\Fonts`,
+/// falling back to `C:\Windows\Fonts` when environment variables are unset.
+pub(crate) fn windows_fonts_dir() -> PathBuf {
+    if let Some(windir) = std::env::var_os("WINDIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(windir).join("Fonts");
+    }
+    if let Some(sysroot) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
+        return PathBuf::from(sysroot).join("Fonts");
+    }
+    PathBuf::from(r"C:\Windows\Fonts")
+}
+
 /// Loads Windows Segoe UI (full Arabic + Latin shaping via harfrust) and Consolas at index 0
 /// so Arabic glyphs and monospace code never render tofu boxes on Windows 11 or Windows Sandbox.
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    let fonts_dir = windows_fonts_dir();
 
-    let segoe_path = Path::new(r"C:\Windows\Fonts\segoeui.ttf");
-    if let Ok(bytes) = std::fs::read(segoe_path) {
+    let segoe_path = fonts_dir.join("segoeui.ttf");
+    if let Ok(bytes) = std::fs::read(&segoe_path) {
         fonts
             .font_data
             .insert("segoe_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -51,8 +64,8 @@ pub fn configure_fonts(ctx: &egui::Context) {
         }
     }
 
-    let consola_path = Path::new(r"C:\Windows\Fonts\consola.ttf");
-    if let Ok(bytes) = std::fs::read(consola_path) {
+    let consola_path = fonts_dir.join("consola.ttf");
+    if let Ok(bytes) = std::fs::read(&consola_path) {
         fonts
             .font_data
             .insert("consolas".to_owned(), Arc::new(FontData::from_owned(bytes)));

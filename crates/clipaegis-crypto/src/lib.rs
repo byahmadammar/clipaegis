@@ -35,6 +35,9 @@ const CONFIG_FILENAME: &str = "config.json";
 
 /// Maximum `vault.aegis` file size accepted before allocation (128 MiB).
 pub const MAX_VAULT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum serialized JSON plaintext vault ceiling enforced BEFORE encryption (96 MiB),
+/// guaranteeing `vault.aegis` can never exceed `MAX_VAULT_FILE_BYTES` and self-brick.
+pub const MAX_VAULT_PLAINTEXT_BYTES: usize = 96 * 1024 * 1024;
 /// Maximum `master.key.dpapi` blob size accepted before allocation (64 KiB).
 pub const MAX_DPAPI_KEY_BYTES: u64 = 64 * 1024;
 /// Maximum `config.json` file size accepted before allocation (1 MiB).
@@ -164,6 +167,7 @@ pub enum VaultError {
     Crypto(String),
     IntegrityTampered(String),
     Serialization(String),
+    CapacityExceeded(String),
 }
 
 impl fmt::Display for VaultError {
@@ -174,6 +178,7 @@ impl fmt::Display for VaultError {
             Self::Crypto(msg) => write!(f, "cryptographic error: {msg}"),
             Self::IntegrityTampered(msg) => write!(f, "vault integrity tampered: {msg}"),
             Self::Serialization(msg) => write!(f, "vault serialization error: {msg}"),
+            Self::CapacityExceeded(msg) => write!(f, "vault capacity exceeded: {msg}"),
         }
     }
 }
@@ -528,7 +533,7 @@ impl Vault {
 
         sort_entries_slice(&mut staged);
         enforce_retention_vec(&mut staged, self.config.max_unpinned_items);
-        self.commit_staged_entries(staged, Some(now_ms))?;
+        self.commit_staged_entries(staged, Some(now_ms), Some(&target_id))?;
         Ok(self.get_by_id(&target_id).cloned())
     }
 
@@ -591,7 +596,7 @@ impl Vault {
 
         sort_entries_slice(&mut staged);
         enforce_retention_vec(&mut staged, self.config.max_unpinned_items);
-        self.commit_staged_entries(staged, Some(now_ms))?;
+        self.commit_staged_entries(staged, Some(now_ms), Some(&target_id))?;
         Ok(self.get_by_id(&target_id).cloned())
     }
 
@@ -623,7 +628,7 @@ impl Vault {
         }
         sort_entries_slice(&mut staged);
         enforce_retention_vec(&mut staged, self.config.max_unpinned_items);
-        self.commit_staged_entries(staged, None)?;
+        self.commit_staged_entries(staged, None, Some(id))?;
         Ok(true)
     }
 
@@ -638,7 +643,7 @@ impl Vault {
         staged[pos].pinned = new_state;
         sort_entries_slice(&mut staged);
         enforce_retention_vec(&mut staged, self.config.max_unpinned_items);
-        self.commit_staged_entries(staged, None)?;
+        self.commit_staged_entries(staged, None, Some(id))?;
         Ok(new_state)
     }
 
@@ -653,7 +658,7 @@ impl Vault {
             old_tag.zeroize();
         }
         staged[pos].tags = normalize_tags(tags);
-        self.commit_staged_entries(staged, None)?;
+        self.commit_staged_entries(staged, None, Some(id))?;
         Ok(true)
     }
 
@@ -666,7 +671,7 @@ impl Vault {
         let mut staged = self.entries.clone();
         let mut removed = staged.remove(pos);
         removed.zeroize_contents();
-        self.commit_staged_entries(staged, None)?;
+        self.commit_staged_entries(staged, None, None)?;
         Ok(true)
     }
 
@@ -723,7 +728,7 @@ impl Vault {
         self.config = cfg;
         let mut staged = self.entries.clone();
         if enforce_retention_vec(&mut staged, new_max) {
-            self.commit_staged_entries(staged, None)?;
+            self.commit_staged_entries(staged, None, None)?;
         }
         Ok(())
     }
@@ -731,22 +736,36 @@ impl Vault {
     /// Encrypts all entries with a fresh 96-bit CSPRNG nonce and 24-byte AAD header,
     /// persisting `<data_dir>/vault.aegis` atomically via `sync_all` + `MoveFileExW`.
     ///
-    /// Refuses to write if the vault is poisoned, if `master_key` is all-zero, or if
-    /// `master.key.dpapi` on disk was rotated or deleted by another process.
-    pub fn save(&self) -> Result<(), VaultError> {
-        self.save_entries_slice(&self.entries)
+    /// Refuses to write if the vault is poisoned, if `master_key` is all-zero, if serialized
+    /// plaintext exceeds `MAX_VAULT_PLAINTEXT_BYTES`, or if `master.key.dpapi` on disk was
+    /// rotated or deleted by another process (immediately zeroizing stale in-memory entries).
+    pub fn save(&mut self) -> Result<(), VaultError> {
+        let res = self.save_entries_slice(&self.entries);
+        if self.poison_state.load(Ordering::Acquire) != POISON_NONE {
+            self.zeroize_entries_in_place();
+        }
+        res
     }
 
     fn save_entries_slice(&self, entries: &[ClipEntry]) -> Result<(), VaultError> {
         self.verify_save_preconditions()?;
+        let json_bytes = serialize_entries_zeroizing(entries, MAX_VAULT_PLAINTEXT_BYTES)?;
+        self.seal_and_write_plaintext(&json_bytes)
+    }
 
-        let json_bytes = serde_json::to_vec(entries)
-            .map(Zeroizing::new)
-            .map_err(|e| VaultError::Serialization(format!("failed serializing entries: {e}")))?;
+    fn seal_and_write_plaintext(&self, json_bytes: &[u8]) -> Result<(), VaultError> {
+        let projected_blob_len = (VAULT_HEADER_LEN + VAULT_NONCE_LEN + VAULT_TAG_LEN)
+            .saturating_add(json_bytes.len()) as u64;
+        if json_bytes.len() > MAX_VAULT_PLAINTEXT_BYTES || projected_blob_len > MAX_VAULT_FILE_BYTES
+        {
+            return Err(VaultError::CapacityExceeded(format!(
+                "serialized vault plaintext ({} bytes) exceeds safe ceiling ({MAX_VAULT_PLAINTEXT_BYTES} bytes)",
+                json_bytes.len()
+            )));
+        }
 
         let saved_at_ms = Utc::now().timestamp_millis();
-        let encrypted =
-            aead_format::seal_vault_payload(&self.master_key, &json_bytes, saved_at_ms)?;
+        let encrypted = aead_format::seal_vault_payload(&self.master_key, json_bytes, saved_at_ms)?;
         fs_atomic::atomic_write_bytes(&self.vault_path(), &encrypted)
     }
 
@@ -980,10 +999,17 @@ impl Vault {
 
     fn commit_staged_entries(
         &mut self,
-        staged: Vec<ClipEntry>,
+        mut staged: Vec<ClipEntry>,
         next_ts: Option<i64>,
+        protected_id: Option<&str>,
     ) -> Result<(), VaultError> {
-        let res = self.save_entries_slice(&staged);
+        self.ensure_writable_or_zeroize_entries()?;
+        let json_bytes = enforce_byte_budget_and_serialize(
+            &mut staged,
+            MAX_VAULT_PLAINTEXT_BYTES,
+            protected_id,
+        )?;
+        let res = self.seal_and_write_plaintext(&json_bytes);
         if self.poison_state.load(Ordering::Acquire) != POISON_NONE {
             self.zeroize_entries_in_place();
         }
@@ -1109,6 +1135,145 @@ fn enforce_retention_vec(entries: &mut Vec<ClipEntry>, max_unpinned_items: usize
         return true;
     }
     false
+}
+
+/// Computes the exact JSON-escaped byte length (including quotes) of a UTF-8 string so
+/// `Zeroizing<Vec<u8>>` can be pre-sized accurately without unzeroized heap reallocations.
+fn json_escaped_str_len(s: &str) -> usize {
+    let mut extra = 2usize; // opening + closing quotes
+    for &b in s.as_bytes() {
+        match b {
+            b'"' | b'\\' | b'\x08' | b'\x0C' | b'\n' | b'\r' | b'\t' => extra += 1,
+            0x00..=0x1F => extra += 5, // \u00XX
+            _ => {}
+        }
+    }
+    s.len().saturating_add(extra)
+}
+
+/// Tight upper-bound serialized JSON byte size for a single [`ClipEntry`].
+fn estimate_entry_json_bytes(entry: &ClipEntry) -> usize {
+    // Fixed JSON keys + punctuation + numeric/boolean fields (~320 bytes ceiling).
+    let mut total = 320usize;
+    total = total.saturating_add(json_escaped_str_len(&entry.id));
+    total = total.saturating_add(json_escaped_str_len(&entry.sha256_hex));
+    total = total.saturating_add(json_escaped_str_len(&entry.text));
+    if let Some(ocr) = entry.ocr_text.as_deref() {
+        total = total.saturating_add(json_escaped_str_len(ocr));
+    }
+    if let Some(img) = entry.image_png_b64.as_deref() {
+        total = total.saturating_add(json_escaped_str_len(img));
+    }
+    total = total.saturating_add(json_escaped_str_len(&entry.source_app));
+    for tag in &entry.tags {
+        total = total
+            .saturating_add(json_escaped_str_len(tag))
+            .saturating_add(1);
+    }
+    total
+}
+
+fn estimate_entries_json_bytes(entries: &[ClipEntry]) -> usize {
+    entries.iter().fold(2usize, |acc, entry| {
+        acc.saturating_add(estimate_entry_json_bytes(entry))
+            .saturating_add(1)
+    })
+}
+
+/// Bounded `io::Write` adapter backed by a pre-allocated `Zeroizing<Vec<u8>>`.
+/// Aborts writes immediately before `buf.len()` could ever exceed `max_bytes`, guaranteeing
+/// zero unzeroized `Vec` heap reallocations and zero oversized allocations on rejection.
+struct BoundedZeroizingWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl io::Write for BoundedZeroizingWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "vault serialized plaintext ceiling exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serializes `entries` directly into a pre-sized `Zeroizing<Vec<u8>>` via
+/// [`BoundedZeroizingWriter`] (eliminating unzeroized intermediate heap reallocations on both
+/// normal saves and `CapacityExceeded` rejections) and strictly enforces `max_bytes`.
+fn serialize_entries_zeroizing(
+    entries: &[ClipEntry],
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let estimated = estimate_entries_json_bytes(entries);
+    // Pre-size strictly up to `max_bytes`; `BoundedZeroizingWriter` refuses any write past
+    // `max_bytes`, so `buf` can mathematically never reallocate when `estimated > max_bytes`.
+    let cap = estimated.min(max_bytes);
+    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
+    let mut writer = BoundedZeroizingWriter {
+        buf: &mut buf,
+        max_bytes,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, entries) {
+        Ok(()) => Ok(buf),
+        Err(_) if writer.exceeded => Err(VaultError::CapacityExceeded(format!(
+            "serialized vault plaintext exceeds safe ceiling ({max_bytes} bytes)"
+        ))),
+        Err(e) => Err(VaultError::Serialization(format!(
+            "failed serializing entries: {e}"
+        ))),
+    }
+}
+
+/// Enforces `max_bytes` serialized plaintext ceiling on `entries` (assumed sorted `pinned`-first,
+/// `updated_at_ms` descending) by evicting oldest unpinned entries (never evicting `pinned`
+/// entries or `protected_id`). Returns `VaultError::CapacityExceeded` cleanly if pinned entries
+/// and/or `protected_id` alone exceed `max_bytes`.
+fn enforce_byte_budget_and_serialize(
+    entries: &mut Vec<ClipEntry>,
+    max_bytes: usize,
+    protected_id: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let pop_oldest_evictable = |vec: &mut Vec<ClipEntry>| -> bool {
+        let Some(pos) = vec
+            .iter()
+            .rposition(|e| !e.pinned && protected_id != Some(e.id.as_str()))
+        else {
+            return false;
+        };
+        let mut evicted = vec.remove(pos);
+        evicted.zeroize_contents();
+        true
+    };
+
+    // Fast pre-eviction pass before allocating the serialization buffer when clearly over budget.
+    while estimate_entries_json_bytes(entries) > max_bytes.saturating_add(4096) {
+        if !pop_oldest_evictable(entries) {
+            break;
+        }
+    }
+
+    loop {
+        match serialize_entries_zeroizing(entries, max_bytes) {
+            Ok(bytes) => return Ok(bytes),
+            Err(VaultError::CapacityExceeded(msg)) => {
+                if !pop_oldest_evictable(entries) {
+                    return Err(VaultError::CapacityExceeded(msg));
+                }
+            }
+            Err(other) => return Err(other),
+        }
+    }
 }
 
 fn probe_file_exists_strict(path: &Path, label: &str) -> Result<bool, VaultError> {
@@ -2023,5 +2188,82 @@ mod tests {
         let t2 = super::fs_atomic::tmp_path_for(&dir.path().join("vault.aegis"));
         assert_ne!(t1, t2);
         assert!(t1.to_string_lossy().ends_with(".tmp"));
+    }
+
+    #[test]
+    fn audit_c1_c3_byte_budget_eviction_and_zero_reallocation_serialization() {
+        let make_entry = |id: &str, text: String, pinned: bool, ts: i64| super::ClipEntry {
+            id: id.to_string(),
+            sha256_hex: super::sha256_hex_bytes(text.as_bytes()),
+            kind: ClipKind::Text,
+            char_count: text.chars().count(),
+            text,
+            ocr_text: None,
+            image_png_b64: None,
+            image_dims: None,
+            source_app: "Code.exe".to_string(),
+            created_at_ms: ts,
+            updated_at_ms: ts,
+            pinned,
+            tags: vec!["tag".to_string()],
+            sanitized: false,
+        };
+
+        // Sorted pinned-first, updated_at_ms descending:
+        // [pinned_1, new_unpinned, old_unpinned]
+        let mut entries = vec![
+            make_entry("pin1", "P".repeat(1200), true, 100),
+            make_entry("new1", "N".repeat(1200), false, 300),
+            make_entry("old1", "O".repeat(1200), false, 200),
+        ];
+
+        // Budget fits 2 entries (~3200 bytes) but NOT 3 entries (~4800 bytes):
+        // must evict `old1` while keeping `pin1` and protected `new1`.
+        let serialized = super::enforce_byte_budget_and_serialize(&mut entries, 3600, Some("new1"))
+            .expect("eviction should fit within 3600 byte budget");
+        assert!(serialized.len() <= 3600);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "pin1");
+        assert_eq!(entries[1].id, "new1");
+
+        // Tighter budget that cannot fit pinned + protected entry must return CapacityExceeded
+        // without silently dropping the pinned or protected entry!
+        let err = super::enforce_byte_budget_and_serialize(&mut entries, 1500, Some("new1"))
+            .expect_err("pinned + protected exceeding budget must fail with CapacityExceeded");
+        assert!(matches!(err, VaultError::CapacityExceeded(_)));
+        assert_eq!(entries.len(), 2);
+
+        // Verify pre-sized Zeroizing serializer does not exceed estimated capacity (zero reallocs).
+        let est = super::estimate_entries_json_bytes(&entries);
+        let buf = super::serialize_entries_zeroizing(&entries, super::MAX_VAULT_PLAINTEXT_BYTES)
+            .expect("serialize within ceiling");
+        assert!(
+            buf.len() <= est,
+            "exact JSON length {} exceeded upper-bound estimate {est}",
+            buf.len()
+        );
+        assert_eq!(
+            buf.capacity(),
+            est,
+            "serializer reallocated beyond pre-sized capacity"
+        );
+
+        // Verify BoundedZeroizingWriter aborts oversized writes immediately without reallocating.
+        let tiny_cap = 256usize;
+        let oversized_err = super::serialize_entries_zeroizing(&entries, tiny_cap)
+            .expect_err("oversized payload must abort with CapacityExceeded");
+        assert!(matches!(oversized_err, VaultError::CapacityExceeded(_)));
+
+        let mut raw_buf = Vec::with_capacity(16);
+        let mut bounded = super::BoundedZeroizingWriter {
+            buf: &mut raw_buf,
+            max_bytes: 16,
+            exceeded: false,
+        };
+        assert!(std::io::Write::write(&mut bounded, b"0123456789").is_ok());
+        assert!(std::io::Write::write(&mut bounded, b"overflow_bytes").is_err());
+        assert!(bounded.exceeded);
+        assert_eq!(bounded.buf.capacity(), 16);
+        assert_eq!(bounded.buf.len(), 10);
     }
 }

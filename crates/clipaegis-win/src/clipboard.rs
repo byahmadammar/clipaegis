@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND,
+    CloseHandle, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, HANDLE, HGLOBAL, HWND,
 };
 use windows_sys::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB};
 use windows_sys::Win32::System::DataExchange::{
@@ -22,9 +22,20 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{ClipboardSnapshot, WinError};
+
+/// Metadata captured synchronously inside `WM_CLIPBOARDUPDATE` before any UI/worker latency
+/// so transient password-manager windows cannot close before process attribution completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardUpdateContext {
+    pub owner_hwnd: Option<isize>,
+    pub fg_hwnd: Option<isize>,
+    pub seq_no: u32,
+    pub source_app: Option<String>,
+    pub access_denied_reason: Option<String>,
+}
 
 /// Maximum UTF-16 byte payload read from `CF_UNICODETEXT` (8 MiB).
 pub(crate) const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -219,9 +230,15 @@ pub(crate) fn extract_basename(full_path: &str) -> Option<String> {
     }
 }
 
-fn process_name_for_hwnd(hwnd: HWND) -> Option<String> {
+enum ProcessLookup {
+    Name(String),
+    AccessDenied { pid: u32 },
+    Unavailable,
+}
+
+fn lookup_process_for_hwnd(hwnd: HWND) -> ProcessLookup {
     if hwnd.is_null() {
-        return None;
+        return ProcessLookup::Unavailable;
     }
     let mut pid: u32 = 0;
     // SAFETY: `hwnd` is non-null; `pid` is a valid mutable pointer.
@@ -229,11 +246,18 @@ fn process_name_for_hwnd(hwnd: HWND) -> Option<String> {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
     if pid == 0 {
-        return None;
+        return ProcessLookup::Unavailable;
     }
     // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only.
     let raw_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    let handle = HandleGuard::new(raw_handle)?;
+    let Some(handle) = HandleGuard::new(raw_handle) else {
+        // SAFETY: `GetLastError` reads thread-local Win32 error state.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_ACCESS_DENIED {
+            return ProcessLookup::AccessDenied { pid };
+        }
+        return ProcessLookup::Unavailable;
+    };
 
     let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
@@ -242,11 +266,62 @@ fn process_name_for_hwnd(hwnd: HWND) -> Option<String> {
         QueryFullProcessImageNameW(handle.raw(), PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
     };
     if ok == 0 || len == 0 {
-        return None;
+        return ProcessLookup::Unavailable;
     }
     let actual_len = (len as usize).min(buf.len());
     let full = String::from_utf16_lossy(&buf[..actual_len]);
-    extract_basename(&full)
+    match extract_basename(&full) {
+        Some(name) => ProcessLookup::Name(name),
+        None => ProcessLookup::Unavailable,
+    }
+}
+
+/// Resolves the clipboard source process with fail-closed elevation handling:
+/// when `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` fails with `ERROR_ACCESS_DENIED`
+/// on an elevated/protected clipboard owner (e.g. elevated KeePass/1Password or UAC broker),
+/// returns `Err(reason)` so clipboard capture skips the item with 0 disk writes.
+fn resolve_source_process_strict(
+    owner_hwnd: HWND,
+    fg_hwnd: HWND,
+) -> Result<Option<String>, String> {
+    match lookup_process_for_hwnd(owner_hwnd) {
+        ProcessLookup::Name(name) => return Ok(Some(name)),
+        ProcessLookup::AccessDenied { pid } => {
+            return Err(format!(
+                "Protected or elevated clipboard owner (PID {pid}, access denied)"
+            ));
+        }
+        ProcessLookup::Unavailable => {}
+    }
+    match lookup_process_for_hwnd(fg_hwnd) {
+        ProcessLookup::Name(name) => Ok(Some(name)),
+        ProcessLookup::AccessDenied { pid } => Err(format!(
+            "Protected or elevated foreground process (PID {pid}, access denied)"
+        )),
+        ProcessLookup::Unavailable => Ok(None),
+    }
+}
+
+/// Captures `(owner_hwnd, fg_hwnd, seq_no)` and resolves process attribution immediately
+/// inside `WM_CLIPBOARDUPDATE` before any UI/worker scheduling delay.
+pub(crate) fn capture_clipboard_update_context() -> ClipboardUpdateContext {
+    // SAFETY: Lock-free read-only Win32 queries.
+    let owner = unsafe { GetClipboardOwner() };
+    let fg = unsafe { GetForegroundWindow() };
+    let seq_no = unsafe { GetClipboardSequenceNumber() };
+
+    let (source_app, access_denied_reason) = match resolve_source_process_strict(owner, fg) {
+        Ok(app) => (app, None),
+        Err(reason) => (None, Some(reason)),
+    };
+
+    ClipboardUpdateContext {
+        owner_hwnd: (!owner.is_null()).then_some(owner as isize),
+        fg_hwnd: (!fg.is_null()).then_some(fg as isize),
+        seq_no,
+        source_app,
+        access_denied_reason,
+    }
 }
 
 /// Returns the executable basename (e.g. `"Code.exe"`) of the current clipboard owner,
@@ -254,12 +329,15 @@ fn process_name_for_hwnd(hwnd: HWND) -> Option<String> {
 pub fn foreground_process_name() -> Option<String> {
     // SAFETY: `GetClipboardOwner` takes no parameters and returns NULL if unowned.
     let owner = unsafe { GetClipboardOwner() };
-    if let Some(name) = process_name_for_hwnd(owner) {
+    if let ProcessLookup::Name(name) = lookup_process_for_hwnd(owner) {
         return Some(name);
     }
     // SAFETY: `GetForegroundWindow` takes no parameters and may return NULL.
     let fg = unsafe { GetForegroundWindow() };
-    process_name_for_hwnd(fg)
+    match lookup_process_for_hwnd(fg) {
+        ProcessLookup::Name(name) => Some(name),
+        _ => None,
+    }
 }
 
 pub(crate) fn decode_utf16le_nul_terminated(bytes: &[u8]) -> String {
@@ -624,13 +702,27 @@ pub(crate) fn decode_png_clipboard(
 /// Reads the current Windows clipboard snapshot with self-write loop prevention,
 /// OS password-manager exclusion format checks, and source process attribution.
 pub fn read_current_clipboard() -> Result<ClipboardSnapshot, WinError> {
-    read_current_clipboard_with_exclusions(|_| false)
+    read_current_clipboard_with_context_and_exclusions(None, |_| false)
 }
 
 /// Reads the current Windows clipboard snapshot while honoring both built-in password-manager
 /// exclusions and a caller-provided custom process exclusion predicate (`extra_excluded`)
 /// strictly BEFORE reading any clipboard payload bytes.
 pub fn read_current_clipboard_with_exclusions<F>(
+    extra_excluded: F,
+) -> Result<ClipboardSnapshot, WinError>
+where
+    F: Fn(&str) -> bool,
+{
+    read_current_clipboard_with_context_and_exclusions(None, extra_excluded)
+}
+
+/// Reads the current Windows clipboard snapshot using synchronously captured
+/// [`ClipboardUpdateContext`] metadata (when its sequence number matches the live clipboard)
+/// so transient password-manager windows cannot close before attribution completes, failing
+/// closed on `ERROR_ACCESS_DENIED` for elevated/protected owners.
+pub fn read_current_clipboard_with_context_and_exclusions<F>(
+    captured_ctx: Option<&ClipboardUpdateContext>,
     extra_excluded: F,
 ) -> Result<ClipboardSnapshot, WinError>
 where
@@ -665,8 +757,38 @@ where
         return Ok(ClipboardSnapshot::ExcludedByFormat { reason });
     }
 
-    // 3. Attribute source process and honor built-in + custom exclusions BEFORE payload read.
-    let source_app = foreground_process_name();
+    // SAFETY: `GetClipboardSequenceNumber` is lock-free and always safe to call.
+    let seq_no = unsafe { GetClipboardSequenceNumber() };
+
+    // 3. Attribute source process (preferring synchronous `WM_CLIPBOARDUPDATE` snapshot when
+    //    `seq_no` matches), failing closed on `ERROR_ACCESS_DENIED` BEFORE reading payload bytes.
+    let source_app = if let Some(ctx) = captured_ctx.filter(|c| c.seq_no == seq_no) {
+        if let Some(reason) = &ctx.access_denied_reason {
+            return Ok(ClipboardSnapshot::ExcludedByFormat {
+                reason: reason.clone(),
+            });
+        }
+        if let Some(app) = &ctx.source_app {
+            Some(app.clone())
+        } else {
+            // SAFETY: Live read-only Win32 fallback if WM_CLIPBOARDUPDATE saw no owner yet.
+            let owner = unsafe { GetClipboardOwner() };
+            let fg = unsafe { GetForegroundWindow() };
+            match resolve_source_process_strict(owner, fg) {
+                Ok(app) => app,
+                Err(reason) => return Ok(ClipboardSnapshot::ExcludedByFormat { reason }),
+            }
+        }
+    } else {
+        // SAFETY: Lock-free read-only Win32 queries.
+        let owner = unsafe { GetClipboardOwner() };
+        let fg = unsafe { GetForegroundWindow() };
+        match resolve_source_process_strict(owner, fg) {
+            Ok(app) => app,
+            Err(reason) => return Ok(ClipboardSnapshot::ExcludedByFormat { reason }),
+        }
+    };
+
     if let Some(app) = source_app
         .as_deref()
         .filter(|name| clipaegis_guard::is_excluded_process(name) || extra_excluded(name))
@@ -675,9 +797,6 @@ where
             reason: format!("Excluded application process: {app}"),
         });
     }
-
-    // SAFETY: `GetClipboardSequenceNumber` is lock-free and always safe to call.
-    let seq_no = unsafe { GetClipboardSequenceNumber() };
 
     // 4. Read CF_UNICODETEXT if available.
     if let Some(text) = read_clipboard_unicode_text() {
@@ -705,16 +824,17 @@ where
         }
     }
 
-    // 6. Fallback to CF_DIB and encode to PNG.
+    // 6. Fallback to CF_DIB and encode to PNG (zeroizing decoded RGBA on encode failure).
     if let Some(mut raw_dib) = read_clipboard_bytes(u32::from(CF_DIB), MAX_CLIPBOARD_IMAGE_BYTES) {
         let decoded = decode_dib_to_rgba(&raw_dib);
         raw_dib.zeroize();
         if let Ok((width, height, rgba)) = decoded {
+            let mut rgba = Zeroizing::new(rgba);
             if let Ok(png_bytes) = encode_rgba_to_png(width, height, &rgba) {
                 return Ok(ClipboardSnapshot::ImageRgba {
                     width,
                     height,
-                    rgba,
+                    rgba: std::mem::take(&mut *rgba),
                     png_bytes,
                     source_app,
                     seq_no,
@@ -735,8 +855,9 @@ pub fn read_clipboard_text_for_paste() -> Result<Option<String>, WinError> {
 }
 
 /// Reads current clipboard UTF-16 text for on-demand Paste-Redacted (`Ctrl+Shift+R`) while
-/// honoring OS exclusion flags, built-in password-manager exclusions, and a caller-provided
-/// custom exclusion predicate (`extra_excluded`) strictly BEFORE reading payload bytes.
+/// honoring OS exclusion flags, built-in password-manager exclusions, fail-closed elevated-owner
+/// checks, and a caller-provided custom exclusion predicate (`extra_excluded`) strictly BEFORE
+/// reading payload bytes.
 pub fn read_clipboard_text_for_paste_with_exclusions<F>(
     extra_excluded: F,
 ) -> Result<Option<String>, WinError>
@@ -759,7 +880,12 @@ where
         return Ok(None);
     }
 
-    let source_app = foreground_process_name();
+    // SAFETY: Read-only Win32 queries; fail closed if owner/foreground is elevated (`ERROR_ACCESS_DENIED`).
+    let owner = unsafe { GetClipboardOwner() };
+    let fg = unsafe { GetForegroundWindow() };
+    let Ok(source_app) = resolve_source_process_strict(owner, fg) else {
+        return Ok(None);
+    };
     if source_app
         .as_deref()
         .is_some_and(|name| clipaegis_guard::is_excluded_process(name) || extra_excluded(name))
@@ -867,16 +993,22 @@ pub fn write_clipboard_text(
     Ok(seq)
 }
 
-/// Empties the Windows clipboard immediately.
+/// Empties the Windows clipboard immediately AND clears Windows Clipboard History (`Win+V`)
+/// via WinRT `Windows.ApplicationModel.DataTransfer.Clipboard::ClearHistory()` (best-effort
+/// when the history service is disabled in headless/sandbox VMs).
 pub fn clear_clipboard_now() -> Result<(), WinError> {
-    let _guard = ClipboardGuard::open()?;
-    // SAFETY: Clipboard is held open by `_guard`.
-    if unsafe { EmptyClipboard() } == 0 {
-        let code = unsafe { GetLastError() };
-        return Err(WinError(format!(
-            "EmptyClipboard failed (win32 error {code})"
-        )));
+    {
+        let _guard = ClipboardGuard::open()?;
+        // SAFETY: Clipboard is held open by `_guard`.
+        if unsafe { EmptyClipboard() } == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(WinError(format!(
+                "EmptyClipboard failed (win32 error {code})"
+            )));
+        }
     }
+    // Close Win32 clipboard handle first so WinRT ClearHistory does not contend on OpenClipboard.
+    let _ = windows::ApplicationModel::DataTransfer::Clipboard::ClearHistory();
     Ok(())
 }
 

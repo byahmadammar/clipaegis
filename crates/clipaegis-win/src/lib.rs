@@ -14,13 +14,19 @@ use serde::{Deserialize, Serialize};
 pub use clipboard::{
     clear_clipboard_if_seq_matches, clear_clipboard_now, foreground_process_name,
     read_clipboard_text_for_paste, read_clipboard_text_for_paste_with_exclusions,
-    read_current_clipboard, read_current_clipboard_with_exclusions, schedule_secret_auto_clear,
-    write_clipboard_text,
+    read_current_clipboard, read_current_clipboard_with_context_and_exclusions,
+    read_current_clipboard_with_exclusions, schedule_secret_auto_clear, write_clipboard_text,
+    ClipboardUpdateContext,
 };
-pub use focus::{current_external_foreground_hwnd, restore_focus_and_autopaste};
+pub use focus::{current_external_foreground_hwnd, restore_focus_and_autopaste, AutoPasteOutcome};
 pub use instance::{show_error_dialog, try_acquire_instance_lock, InstanceLock};
-pub use listener::{start_listener_thread, ListenerHandle};
-pub use ocr::{probe_ocr_capabilities, run_offline_ocr_rgba};
+pub use listener::{
+    start_listener_thread, start_listener_thread_with_wake, HotkeyRegistrationStatus,
+    ListenerHandle,
+};
+pub use ocr::{
+    probe_ocr_capabilities, run_offline_ocr_rgba, run_offline_ocr_rgba_on_current_thread,
+};
 
 /// Error returned by Win32/WinRT operations in `clipaegis-win`.
 #[derive(Debug, Clone)]
@@ -48,8 +54,9 @@ pub enum HotkeyAction {
 /// Events emitted asynchronously by the Win32 `HWND_MESSAGE` listener thread.
 #[derive(Debug, Clone)]
 pub enum WinEvent {
-    /// Windows reported a clipboard change via `WM_CLIPBOARDUPDATE`.
-    ClipboardUpdated,
+    /// Windows reported a clipboard change via `WM_CLIPBOARDUPDATE`, carrying synchronously
+    /// captured owner/foreground/sequence metadata.
+    ClipboardUpdated(ClipboardUpdateContext),
     /// User pressed one of ClipAegis's registered global hotkeys (`WM_HOTKEY`).
     Hotkey(HotkeyAction),
 }
@@ -486,5 +493,33 @@ mod tests {
             let _ = clipboard::decode_png_clipboard(buf.clone());
             let _ = clipboard::decode_utf16le_nul_terminated(&buf);
         }
+    }
+
+    #[test]
+    fn audit_win_hotkey_status_and_focus_safety() {
+        let all_ok = HotkeyRegistrationStatus {
+            toggle_popup: true,
+            paste_redacted: true,
+            panic_wipe: true,
+        };
+        assert!(all_ok.all_registered());
+        assert!(all_ok.failed_hotkey_names().is_empty());
+
+        let partial = HotkeyRegistrationStatus {
+            toggle_popup: true,
+            paste_redacted: false,
+            panic_wipe: false,
+        };
+        assert!(!partial.all_registered());
+        assert_eq!(
+            partial.failed_hotkey_names(),
+            vec!["Ctrl+Shift+R", "Ctrl+Alt+Backspace"]
+        );
+
+        // Listener starts with wake callback and reports hotkey status cleanly.
+        let (_rx, handle) =
+            start_listener_thread_with_wake(Some(std::sync::Arc::new(|| {}))).expect("listener");
+        let _status = handle.hotkey_status();
+        handle.stop();
     }
 }

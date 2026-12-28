@@ -1883,3 +1883,161 @@ fn stage3_redteam_mcp_header_smuggling_whitespace_terminator_and_prealloc_dos() 
         "\\n-prefixed OpenAI key leaked over MCP: {out6_str}"
     );
 }
+
+#[test]
+fn audit_sf1_sf2_sf5_and_mcp_hardening_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut vault = Vault::open_with_raw_key(dir.path(), [0x7C; 32]).expect("vault");
+
+    // 1. SF-1: Placeholder substring bypasses must NEVER escape Secret Firewall or MCP
+    let sf1_samples = [
+        [
+            "sk",
+            "-proj-",
+            "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ",
+            "_example",
+        ]
+        .concat(),
+        [
+            "sk",
+            "-ant-api03-",
+            "K8mP2vX9qL4nR7tY1wZ5bC3jF6hG0dS8aE2u",
+            "-redacted",
+        ]
+        .concat(),
+        [
+            "Authorization: Bearer ",
+            "opaqueRealProdToken9876543210example",
+        ]
+        .concat(),
+        [
+            "postgres://admin:",
+            "S3cr3tP@ssExample99",
+            "@prod.db.internal:5432/app",
+        ]
+        .concat(),
+        [
+            "postgres://admin:",
+            "{S3cr3tP4ss!99",
+            "@prod.db.internal:5432/app",
+        ]
+        .concat(),
+        [
+            "postgres://admin:",
+            "$P4SSW0RD_2026",
+            "@prod.db.internal:5432/app",
+        ]
+        .concat(),
+    ];
+    for sample in &sf1_samples {
+        assert!(
+            !scan_secrets(sample).is_empty(),
+            "SF-1 sample bypassed scan_secrets: {sample:?}"
+        );
+        let scrubbed = enforce_outbound_redaction(sample);
+        assert!(
+            scan_secrets(&scrubbed).is_empty(),
+            "SF-1 sample left residual secret: {scrubbed:?}"
+        );
+    }
+
+    // 2. SF-2: [REDACTED:x] poisoning of PEM, OpenSSH, PuTTY, GCP trailing key, and 5-hyphen armor comments
+    let rsa_hdr = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+    let rsa_ftr = ["-----END ", "RSA PRIVATE KEY-----"].concat();
+    let rsa_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+    let pem_poison = format!("{rsa_hdr}\n[REDACTED:x]\n{rsa_hdr}\n{rsa_body}\n{rsa_ftr}");
+    assert!(!scan_secrets(&pem_poison).is_empty());
+    assert!(!enforce_outbound_redaction(&pem_poison).contains(rsa_body));
+
+    let gcp_trailing = format!(
+        "{{\"private_key\":\"{}\\n[REDACTED:X]\\n{}\\n{}\"}}",
+        ["-----BEGIN ", "PRIVATE KEY-----"].concat(),
+        ["-----END ", "PRIVATE KEY-----"].concat(),
+        rsa_body
+    );
+    assert!(!scan_secrets(&gcp_trailing).is_empty());
+    assert!(!enforce_outbound_redaction(&gcp_trailing).contains(rsa_body));
+
+    let pgp_dashed = format!(
+        "{}\nComment: ----- prod backup -----\n\nlQdGBGZ1{rsa_body}\n{}",
+        ["-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"].concat(),
+        ["-----END ", "PGP PRIVATE KEY BLOCK-----"].concat()
+    );
+    assert!(!scan_secrets(&pgp_dashed).is_empty());
+    assert!(!enforce_outbound_redaction(&pgp_dashed).contains(rsa_body));
+
+    // 3. SF-5/6/7: Base64 K8s secret, PowerShell backtick, URL %2D, Math Bold, ANSI CSI, quoted BIP-39, 3-word user path
+    let k8s_b64 = "OPENAI_API_KEY: c2stcHJvai1BOXhLMm1QN3FSNHRWOHdaMWJONWNNM2pINmdGMGRTMkw4cFE=";
+    assert!(!scan_secrets(k8s_b64).is_empty());
+    assert!(!enforce_outbound_redaction(k8s_b64).contains("c2stcHJvai1"));
+
+    let ps_split = "$k = \"sk-proj-`\nA9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ\"";
+    assert!(!scan_secrets(ps_split).is_empty());
+    assert!(!enforce_outbound_redaction(ps_split).contains("A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"));
+
+    let url_enc = "https://api.internal/?key=sk%2Dproj%2DA9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ";
+    assert!(!scan_secrets(url_enc).is_empty());
+    assert!(!enforce_outbound_redaction(url_enc).contains("A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"));
+
+    let math_bold = "\u{1D42C}\u{1D424}-proj-A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ";
+    assert!(!scan_secrets(math_bold).is_empty());
+    let ansi_secret = "sk-proj-\x1b[31mA9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ\x1b[0m";
+    assert!(!scan_secrets(ansi_secret).is_empty());
+    assert!(
+        !enforce_outbound_redaction(ansi_secret).contains("A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ")
+    );
+    assert_eq!(
+        enforce_outbound_redaction("hello\0\x1b[31mworld\x1b[0m"),
+        "helloworld"
+    );
+
+    let quoted_bip39 =
+        "1.\"abandon\"\n2.\"ability\"\n3.\"able\"\n4.\"about\"\n5.\"above\"\n6.\"absent\"\n7.\"absorb\"\n8.\"abstract\"\n9.\"absurd\"\n10.\"abuse\"\n11.\"access\"\n12.\"accident\"";
+    assert_eq!(
+        enforce_outbound_redaction(quoted_bip39),
+        "1.\"[REDACTED:BIP39_SEED_PHRASE]\""
+    );
+
+    let three_word = "C:\\Us\u{0435}rs\\Ahmed Ben Ammar\\notes.txt";
+    let three_out = enforce_outbound_redaction(three_word);
+    assert!(!three_out.contains("Ahmed") && !three_out.contains("Ammar"));
+
+    // 4. MCP-1 & MCP-3: Over-wire SF-1/SF-2 sanitization, preview truncation, untrusted flag, strict handshake
+    let mcp_poison_req = json!({
+        "jsonrpc": "2.0",
+        "id": 201,
+        "method": "tools/call",
+        "params": {
+            "name": "sanitize_text_for_ai",
+            "arguments": {
+                "text": format!("{pem_poison}\n{}\n{k8s_b64}", sf1_samples[0])
+            }
+        }
+    })
+    .to_string();
+    let mcp_resp = handle_jsonrpc_message(&mut vault, &mcp_poison_req).expect("mcp resp");
+    assert!(!mcp_resp.contains(rsa_body));
+    assert!(!mcp_resp.contains("A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"));
+    assert!(!mcp_resp.contains("c2stcHJvai1"));
+    assert!(scan_secrets(&mcp_resp).is_empty());
+
+    // Strict initialize handshake over synced read-only vault
+    let sync_dir = tempfile::tempdir().expect("sync tempdir");
+    let pre_init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "list_recent_clips", "arguments": {} }
+    })
+    .to_string();
+    let mut strict_out = Vec::new();
+    clipaegis_mcp::process_mcp_stream_synced_strict(
+        sync_dir.path(),
+        Cursor::new(format!("{pre_init}\n").into_bytes()),
+        &mut strict_out,
+    )
+    .expect("strict stream");
+    let strict_val: Value =
+        serde_json::from_str(std::str::from_utf8(&strict_out).expect("utf8").trim()).expect("json");
+    assert_eq!(strict_val["error"]["code"], -32600);
+}

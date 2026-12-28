@@ -295,6 +295,24 @@ impl ExclusionList {
         self.processes = default_excluded_processes();
     }
 
+    /// Ensures every permanently-enforced built-in password manager is present in the list
+    /// while preserving any custom user-added entries.
+    pub fn ensure_builtins(&mut self) {
+        let defaults = default_excluded_processes();
+        let mut merged = Vec::with_capacity(defaults.len().max(self.processes.len()));
+        for d in defaults {
+            if !merged.contains(&d) {
+                merged.push(d);
+            }
+        }
+        for existing in self.processes.drain(..) {
+            if !merged.contains(&existing) {
+                merged.push(existing);
+            }
+        }
+        self.processes = merged;
+    }
+
     /// Returns `true` when `source_app` (executable name or full path) matches any configured
     /// exclusion entry (exact `.exe` match or compact stem match).
     pub fn matches_process(&self, source_app: &str) -> bool {

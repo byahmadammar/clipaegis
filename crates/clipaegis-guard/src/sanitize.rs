@@ -64,7 +64,11 @@ fn is_url_homograph_zero_width(ch: char) -> bool {
 fn is_trojan_bidi_or_invisible(ch: char) -> bool {
     matches!(
         ch,
-        '\u{0000}'
+        '\u{0000}'..='\u{0008}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'
             | '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
@@ -79,11 +83,34 @@ fn is_trojan_bidi_or_invisible(ch: char) -> bool {
     )
 }
 
-fn strip_trojan_bidi_and_zero_width(input: &str) -> String {
-    if input.is_ascii() || !input.chars().any(is_trojan_bidi_or_invisible) {
-        return input.to_string();
+fn strip_ansi_escape_sequences(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.as_bytes().contains(&0x1B) {
+        return std::borrow::Cow::Borrowed(input);
     }
-    input
+    static ANSI_ESCAPE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ANSI_ESCAPE_RE.get_or_init(|| {
+        Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+            .expect("valid ANSI CSI/OSC escape regex")
+    });
+    re.replace_all(input, "")
+}
+
+fn has_trojan_bidi_or_control(input: &str) -> bool {
+    if input.is_ascii() {
+        return input
+            .as_bytes()
+            .iter()
+            .any(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F);
+    }
+    input.chars().any(is_trojan_bidi_or_invisible)
+}
+
+fn strip_trojan_bidi_and_zero_width(input: &str) -> String {
+    let without_ansi = strip_ansi_escape_sequences(input);
+    if !has_trojan_bidi_or_control(&without_ansi) {
+        return without_ansi.into_owned();
+    }
+    without_ansi
         .chars()
         .filter(|&c| !is_trojan_bidi_or_invisible(c))
         .collect()
@@ -588,7 +615,7 @@ fn scrub_obfuscated_user_paths_via_view(text: &str, decode_escapes: bool) -> Str
     static VIEW_USER_SPAN_RE: OnceLock<Regex> = OnceLock::new();
     let re = VIEW_USER_SPAN_RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:(?:\\+[.?]\\+)?[A-Z]:\\+Users\\+|\\+(?:[.?]\\+UNC\\+)?[^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+\\+(?:[A-Z]\$\\+)?Users\\+|[A-Z]:/Users/|(?:^|[\s"'`=:\(\[\{<,;]|file://(?:localhost)?)/(?:Users|home|mnt/[a-zA-Z]/Users)/)([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)?)"#,
+            r#"(?i)(?:(?:\\+[.?]\\+)?[A-Z]:\\+Users\\+|\\+(?:[.?]\\+UNC\\+)?[^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+\\+(?:[A-Z]\$\\+)?Users\\+|[A-Z]:/Users/|(?:^|[\s"'`=:\(\[\{<,;]|file://(?:localhost)?)/(?:Users|home|mnt/[a-zA-Z]/Users)/)([^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+(?: [^\\/\r\n\t "'`<>|*?\[\]:;,)}=]+)*)"#,
         )
         .expect("valid VIEW_USER_SPAN_RE")
     });
@@ -602,28 +629,35 @@ fn scrub_obfuscated_user_paths_via_view(text: &str, decode_escapes: bool) -> Str
         if should_skip_system_user(raw_u) {
             continue;
         }
-        // If username contains space followed by a prose conjunction, only scrub first token.
+        // If username contains space followed by a prose conjunction (and is NOT immediately
+        // followed by a path separator), only scrub the first token.
+        let followed_by_path_sep =
+            view.text[u.end()..].starts_with('\\') || view.text[u.end()..].starts_with('/');
         let effective_end = if raw_u.contains(' ') {
-            let has_conj = raw_u.split(' ').any(|tok| {
-                matches!(
-                    tok,
-                    "and"
-                        | "or"
-                        | "from"
-                        | "with"
-                        | "into"
-                        | "to"
-                        | "for"
-                        | "is"
-                        | "was"
-                        | "are"
-                        | "by"
-                )
-            });
-            if has_conj || raw_u.chars().count() > 64 {
-                raw_u.find(' ').map_or(u.end(), |sp| u.start() + sp)
-            } else {
+            if followed_by_path_sep && raw_u.chars().count() <= 64 {
                 u.end()
+            } else {
+                let has_conj = raw_u.split(' ').any(|tok| {
+                    matches!(
+                        tok,
+                        "and"
+                            | "or"
+                            | "from"
+                            | "with"
+                            | "into"
+                            | "to"
+                            | "for"
+                            | "is"
+                            | "was"
+                            | "are"
+                            | "by"
+                    )
+                });
+                if has_conj || raw_u.chars().count() > 64 {
+                    raw_u.find(' ').map_or(u.end(), |sp| u.start() + sp)
+                } else {
+                    u.end()
+                }
             }
         } else {
             u.end()

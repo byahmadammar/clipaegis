@@ -79,7 +79,7 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), Vaul
     atomic_write_impl(target, bytes, true)
 }
 
-/// Low-latency atomic file replacement (`<target>.tmp` + kernel `flush()` +
+/// Low-latency atomic file replacement (`<target>.tmp` + direct OS write +
 /// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`) used during `<10 ms` Panic Wipe key rotation
 /// to avoid multi-barrier Hyper-V VHDX `FlushFileBuffers` stalls.
 pub(crate) fn atomic_write_bytes_fast(target: &Path, bytes: &[u8]) -> Result<(), VaultError> {
@@ -108,9 +108,6 @@ fn atomic_write_impl(target: &Path, bytes: &[u8], durable_sync: bool) -> Result<
         if durable_sync {
             file.sync_all()
                 .map_err(|e| VaultError::Io(format!("failed syncing temporary file: {e}")))?;
-        } else {
-            file.flush()
-                .map_err(|e| VaultError::Io(format!("failed flushing temporary file: {e}")))?;
         }
     }
 
@@ -146,7 +143,8 @@ fn atomic_write_impl(target: &Path, bytes: &[u8], durable_sync: bool) -> Result<
     )))
 }
 
-/// Overwrites an existing file on disk with zero bytes, flushes to the OS, and unlinks it.
+/// Overwrites an existing file on disk with zero bytes, durably `sync_data()`s small key files
+/// (<= 64 KiB, e.g. MFT-resident `master.key.dpapi`) to storage, and unlinks it.
 pub(crate) fn secure_zero_overwrite_and_delete(path: &Path) -> Result<(), VaultError> {
     zero_overwrite_and_delete_impl(path, false)
 }
@@ -240,9 +238,11 @@ fn zero_overwrite_and_delete_impl(path: &Path, durable_sync: bool) -> Result<(),
     if durable_sync {
         file.sync_all()
             .map_err(|e| VaultError::Io(format!("failed syncing zeroed file: {e}")))?;
-    } else {
-        file.flush()
-            .map_err(|e| VaultError::Io(format!("failed flushing zeroed file: {e}")))?;
+    } else if file_len <= ZERO_OVERWRITE_CHUNK_BYTES as u64 {
+        // Durably flush small MFT-resident key files (e.g. master.key.dpapi) so zero-overwritten
+        // key material hits storage before unlink even under fast panic wipe.
+        file.sync_data()
+            .map_err(|e| VaultError::Io(format!("failed syncing zeroed key file: {e}")))?;
     }
     drop(file);
     remove_if_exists(path)

@@ -176,18 +176,51 @@ mod tests {
     #[test]
     fn bidi_layout_job_isolates_arabic_and_ascii_runs() {
         let sample = "إعدادات الأمان AES-256-GCM و 14 حجب";
-        let job = i18n::bidi_layout_job(
+        // RTL mode reverses visual run order per line while keeping Latin/digit runs LTR
+        // and isolating inter-run whitespace cleanly so harfrust shapes each script accurately.
+        let rtl_job = i18n::bidi_layout_job(
             sample,
             egui::FontId::proportional(14.0),
             theme::TEXT_PRIMARY,
             400.0,
             true,
         );
-        assert_eq!(job.text, sample);
+        assert_eq!(rtl_job.text, "حجب 14 و AES-256-GCM إعدادات الأمان");
         assert!(
-            job.sections.len() >= 3,
-            "mixed Arabic/ASCII text must split into isolated unmerged sections"
+            rtl_job.sections.len() >= 5,
+            "mixed Arabic/ASCII RTL text must split into isolated unmerged visual sections"
         );
+        // Contiguous byte ranges required by epaint::LayoutJob::debug_sanity_check()
+        rtl_job.debug_sanity_check();
+
+        // LTR mode preserves logical order with isolated Arabic/ASCII sections.
+        let ltr_job = i18n::bidi_layout_job(
+            sample,
+            egui::FontId::proportional(14.0),
+            theme::TEXT_PRIMARY,
+            400.0,
+            false,
+        );
+        assert_eq!(ltr_job.text, sample);
+        assert!(ltr_job.sections.len() >= 3);
+        ltr_job.debug_sanity_check();
+
+        // Extended Arabic Unicode blocks U+0870..=U+089F and U+FE70..=U+FEFC are recognized.
+        assert!(i18n::is_arabic_char('\u{0870}'));
+        assert!(i18n::is_arabic_char('\u{FE8D}'));
+        assert!(!i18n::is_arabic_char('A'));
+
+        // Windows fonts directory resolver never returns an empty path.
+        let fonts_dir = theme::windows_fonts_dir();
+        assert!(fonts_dir.ends_with("Fonts"));
+
+        // ExclusionList::ensure_builtins restores all built-ins while preserving custom apps.
+        let mut list = exclusions::ExclusionList::default_list();
+        let _ = list.add("customapp.exe");
+        let _ = list.remove("bitwarden.exe");
+        list.ensure_builtins();
+        assert!(list.matches_process("Bitwarden.exe"));
+        assert!(list.matches_process("customapp.exe"));
     }
 
     #[test]
