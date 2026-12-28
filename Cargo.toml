@@ -37,7 +37,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4.6", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features"] }
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
-wgpu = { version = "31", default-features = false, features = ["std", "dx12", "wgsl"] }
+wgpu = { version = "30", default-features = false, features = ["std", "dx12", "wgsl"] }
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 png = "0.18"
 tempfile = "3.27"
