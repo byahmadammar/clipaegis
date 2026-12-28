@@ -59,6 +59,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { version = "0.61", features = [
+    "ApplicationModel_DataTransfer",
     "Foundation",
     "Foundation_Collections",
     "Globalization",

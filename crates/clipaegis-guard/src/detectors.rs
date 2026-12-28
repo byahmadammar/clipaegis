@@ -344,6 +344,7 @@ enum RuleValidator {
     Standard,
     NonAlnumLeft,
     NonAlnumBoth,
+    AwsKeyBoundary,
     JwtHeader,
     DbUriPassword,
     PrivateKeyBlock,
@@ -483,7 +484,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "GITHUB_PAT_CLASSIC",
         category: "git_registry",
-        pattern: r"ghp_[A-Za-z0-9]{30,64}",
+        pattern: r"ghp_[A-Za-z0-9]{30,}",
         prefilter_literals: &["ghp_"],
         prefer_group_1: false,
         validator: RuleValidator::NonAlnumBoth,
@@ -491,7 +492,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "GITHUB_PAT_FINE_GRAINED",
         category: "git_registry",
-        pattern: r"github_pat_[A-Za-z0-9_]{30,256}",
+        pattern: r"github_pat_[A-Za-z0-9_]{30,}",
         prefilter_literals: &["github_pat_"],
         prefer_group_1: false,
         validator: RuleValidator::NonAlnumLeft,
@@ -499,7 +500,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "GITHUB_OAUTH_TOKEN",
         category: "git_registry",
-        pattern: r"gho_[A-Za-z0-9]{30,64}",
+        pattern: r"gho_[A-Za-z0-9]{30,}",
         prefilter_literals: &["gho_"],
         prefer_group_1: false,
         validator: RuleValidator::NonAlnumBoth,
@@ -507,7 +508,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "GITHUB_USER_TO_SERVER_TOKEN",
         category: "git_registry",
-        pattern: r"ghu_[A-Za-z0-9]{30,64}",
+        pattern: r"ghu_[A-Za-z0-9]{30,}",
         prefilter_literals: &["ghu_"],
         prefer_group_1: false,
         validator: RuleValidator::NonAlnumBoth,
@@ -515,7 +516,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "GITHUB_APP_INSTALLATION_TOKEN",
         category: "git_registry",
-        pattern: r"ghs_[A-Za-z0-9]{30,64}",
+        pattern: r"ghs_[A-Za-z0-9]{30,}",
         prefilter_literals: &["ghs_"],
         prefer_group_1: false,
         validator: RuleValidator::NonAlnumBoth,
@@ -523,7 +524,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "GITHUB_REFRESH_TOKEN",
         category: "git_registry",
-        pattern: r"ghr_[A-Za-z0-9]{30,96}",
+        pattern: r"ghr_[A-Za-z0-9]{30,}",
         prefilter_literals: &["ghr_"],
         prefer_group_1: false,
         validator: RuleValidator::NonAlnumBoth,
@@ -586,7 +587,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
             "AZCA",
         ],
         prefer_group_1: false,
-        validator: RuleValidator::NonAlnumBoth,
+        validator: RuleValidator::AwsKeyBoundary,
     },
     RegexRuleSpec {
         id: "AWS_TEMP_SESSION_KEY",
@@ -594,7 +595,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
         pattern: r"ASIA[0-9A-Z]{16}",
         prefilter_literals: &["ASIA"],
         prefer_group_1: false,
-        validator: RuleValidator::NonAlnumBoth,
+        validator: RuleValidator::AwsKeyBoundary,
     },
     RegexRuleSpec {
         id: "AWS_SECRET_ACCESS_KEY",
@@ -856,7 +857,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "PEM_PRIVATE_KEY",
         category: "crypto_auth_pii",
-        pattern: r"(?s)-----BEGIN (?:RSA |EC |DSA |ENCRYPTED |PGP |PKCS8 |ED25519 |X25519 )?PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END (?:RSA |EC |DSA |ENCRYPTED |PGP |PKCS8 |ED25519 |X25519 )?PRIVATE KEY(?: BLOCK)?-----|(?:\\+[rn]|[A-Za-z0-9+/=\r\n\t :,.@()_-]){16,})",
+        pattern: r"(?s)-----BEGIN (?:RSA |EC |DSA |ENCRYPTED |PGP |PKCS8 |ED25519 |X25519 )?PRIVATE KEY(?: BLOCK)?-----(?:(?:[^-]|-{1,4}[^-]|-{5,}(?:[^-BE]|B[^E-]|BE[^G-]|BEG[^I-]|BEGI[^N-]|BEGIN[^ -]|E[^N-]|EN[^D-]|END[^ -]))*?-----END (?:RSA |EC |DSA |ENCRYPTED |PGP |PKCS8 |ED25519 |X25519 )?PRIVATE KEY(?: BLOCK)?-----|(?:\\+[rn]|[A-Za-z0-9+/=\r\n\t :,.@()_]|-{1,4}[A-Za-z0-9+/=\r\n\t :,.@()_\\]|-{5,}(?:[AC-Za-z0-9+/=\r\n\t :,.@()_\\]|B[^E-]|BE[^G-]|BEG[^I-]|BEGI[^N-]|BEGIN[^ -])){16,})",
         prefilter_literals: &["PRIVATE KEY"],
         prefer_group_1: false,
         validator: RuleValidator::PrivateKeyBlock,
@@ -864,7 +865,7 @@ const REGEX_SPECS: &[RegexRuleSpec] = &[
     RegexRuleSpec {
         id: "SSH_PUTTY_PRIVATE_KEY",
         category: "crypto_auth_pii",
-        pattern: r"(?s)-----BEGIN OPENSSH PRIVATE KEY-----(?:.*?-----END OPENSSH PRIVATE KEY-----|(?:\\+[rn]|[A-Za-z0-9+/=\r\n\t :-]){16,})|PuTTY-User-Key-File-[23]:\s*[A-Za-z0-9-]+(?:.*?(?:\r?\n|(?:\\+r)?\\+n)Private-MAC:\s*[0-9a-fA-F]+|(?:(?:\r?\n|(?:\\+r)?\\+n)[^\r\n\\]+){1,256})",
+        pattern: r"(?s)-----BEGIN OPENSSH PRIVATE KEY-----(?:(?:[^-]|-{1,4}[^-]|-{5,}(?:[^-BE]|B[^E-]|BE[^G-]|BEG[^I-]|BEGI[^N-]|BEGIN[^ -]|E[^N-]|EN[^D-]|END[^ -]))*?-----END OPENSSH PRIVATE KEY-----|(?:\\+[rn]|[A-Za-z0-9+/=\r\n\t :]|-{1,4}[A-Za-z0-9+/=\r\n\t :\\]|-{5,}(?:[AC-Za-z0-9+/=\r\n\t :\\]|B[^E-]|BE[^G-]|BEG[^I-]|BEGI[^N-]|BEGIN[^ -])){16,})|PuTTY-User-Key-File-[23]:\s*[A-Za-z0-9-]+(?:.*?(?:\r?\n|(?:\\+r)?\\+n)Private-MAC:\s*[0-9a-fA-F]+|(?:(?:\r?\n|(?:\\+r)?\\+n)[^\r\n\\]+){1,256})",
         prefilter_literals: &["PRIVATE KEY", "PuTTY-User-Key-File-"],
         prefer_group_1: false,
         validator: RuleValidator::PrivateKeyBlock,
@@ -943,36 +944,128 @@ fn compiled_rule_set() -> &'static CompiledRuleSet {
     })
 }
 
-fn is_placeholder_secret(val: &str) -> bool {
-    let trimmed = val.trim().trim_matches(|c| c == '"' || c == '\'');
-    if trimmed.is_empty() || trimmed.starts_with("${") || trimmed.starts_with('<') {
-        return true;
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    upper.contains("REDACTED")
-        || upper.contains("EXAMPLE")
-        || upper.contains("PLACEHOLDER")
-        || upper.contains("CHANGEME")
-        || upper.contains("REPLACE_ME")
-        || upper.contains("YOUR_API_KEY")
-        || upper.contains("YOUR-API-KEY")
-        || upper.contains("YOUR_TOKEN")
-        || upper.contains("YOUR-TOKEN")
-        || upper.contains("YOUR_SECRET")
-        || upper.contains("INSERT_KEY")
+/// Returns `true` ONLY when `trimmed` is an exact ClipAegis redaction marker
+/// such as `[REDACTED:DB_URI_PASSWORD]` or `[REDACTED:PEM_PRIVATE_KEY]` with no
+/// surrounding secret bytes.
+fn is_exact_redacted_marker(trimmed: &str) -> bool {
+    let Some(inner) = trimmed
+        .strip_prefix("[REDACTED:")
+        .and_then(|s| s.strip_suffix(']'))
+    else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner.len() <= 64
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Returns `true` ONLY for balanced full-value template placeholders (`${VAR}`, `{{VAR}}`,
+/// `<password>`, `{password}`). Never matches unbalanced prefixes like `{S3cr3tP4ss!99`
+/// or high-entropy secrets containing punctuation/digits.
+fn is_balanced_template_placeholder(trimmed: &str) -> bool {
+    if let Some(inner) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        if !inner.is_empty() && inner.len() <= 64 {
+            let mut bytes = inner.bytes();
+            if let Some(first) = bytes.next() {
+                if (first.is_ascii_alphabetic() || first == b'_')
+                    && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    if let Some(inner) = trimmed
+        .strip_prefix("{{")
+        .and_then(|s| s.strip_suffix("}}"))
+        .map(str::trim)
+    {
+        if !inner.is_empty() && inner.len() <= 64 {
+            return inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        }
+        return false;
+    }
+
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        if !inner.is_empty() && inner.len() <= 32 {
+            let mut bytes = inner.bytes();
+            if let Some(first) = bytes.next() {
+                // Only pure alphabetic/underscore/hyphen template names like `{password}` or `{DB_PASS}`.
+                if (first.is_ascii_alphabetic() || first == b'_')
+                    && bytes.all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-')
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        if !inner.is_empty() && inner.len() <= 40 {
+            let mut bytes = inner.bytes();
+            if let Some(first) = bytes.next() {
+                if (first.is_ascii_alphabetic() || first == b'_')
+                    && bytes.all(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-' | b' '))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    false
+}
+
+/// Returns `true` ONLY for exact canonical AWS documentation fixture values that
+/// appear verbatim across official AWS docs/tutorials.
+fn is_canonical_doc_fixture(rule_id: &str, val: &str) -> bool {
+    let trimmed = val.trim().trim_matches(|c| c == '"' || c == '\'');
+    match rule_id {
+        "AWS_ACCESS_KEY_ID" => trimmed == "AKIAIOSFODNN7EXAMPLE",
+        "AWS_SECRET_ACCESS_KEY" => {
+            trimmed == "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+                || trimmed == r"wJalrXUtnFEMI\/K7MDENG\/bPxRfiCYEXAMPLEKEY"
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` ONLY for exact shell env-var references like `$DB_PASS` or `$PGPASSWORD`
+/// (pure uppercase letters + underscores, NO digits — so real passwords like `$P4SSW0RD_2026`
+/// or `$uperS3cr3t!` are NEVER suppressed).
 fn is_env_var_placeholder(trimmed: &str) -> bool {
     let Some(rest) = trimmed.strip_prefix('$') else {
         return false;
     };
-    if rest.is_empty() {
+    if rest.is_empty() || rest.len() > 40 {
         return false;
     }
     let lower = rest.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "password" | "pass" | "passwd" | "pwd" | "secret" | "token" | "db_pass" | "db_password"
+        "password"
+            | "pass"
+            | "passwd"
+            | "pwd"
+            | "secret"
+            | "token"
+            | "db_pass"
+            | "db_password"
+            | "db_pwd"
+            | "pgpassword"
+            | "mysql_password"
+            | "redis_password"
+            | "mongo_password"
+            | "api_key"
+            | "auth_token"
     ) {
         return true;
     }
@@ -981,24 +1074,59 @@ fn is_env_var_placeholder(trimmed: &str) -> bool {
         return false;
     };
     (first.is_ascii_uppercase() || first == '_')
-        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c == '_')
 }
 
-fn is_valid_db_password(pw: &str) -> bool {
-    let trimmed = pw.trim();
+/// Returns `true` ONLY when a contextual/generic secret value is an exact full-value
+/// dummy placeholder (never a substring match inside a real credential!).
+fn is_exact_contextual_placeholder(rule_id: &str, val: &str) -> bool {
+    let trimmed = val.trim().trim_matches(|c| c == '"' || c == '\'');
     if trimmed.is_empty()
-        || trimmed.starts_with("${")
+        || is_canonical_doc_fixture(rule_id, trimmed)
+        || is_exact_redacted_marker(trimmed)
+        || is_balanced_template_placeholder(trimmed)
         || is_env_var_placeholder(trimmed)
-        || trimmed.starts_with('<')
-        || trimmed.starts_with('{')
-        || is_placeholder_secret(trimmed)
     {
-        return false;
+        return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    !matches!(
-        lower.as_str(),
-        "password"
+
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c == '-' {
+                '_'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+
+    matches!(
+        normalized.as_str(),
+        "redacted"
+            | "example"
+            | "example_key"
+            | "example_token"
+            | "example_secret"
+            | "example_password"
+            | "placeholder"
+            | "changeme"
+            | "change_me"
+            | "replace_me"
+            | "replaceme"
+            | "your_api_key"
+            | "your_api_key_here"
+            | "your_token"
+            | "your_token_here"
+            | "your_secret"
+            | "your_secret_here"
+            | "your_password"
+            | "your_password_here"
+            | "insert_key"
+            | "insert_key_here"
+            | "insert_token"
+            | "insert_secret"
+            | "password"
             | "pass"
             | "passwd"
             | "pwd"
@@ -1009,9 +1137,15 @@ fn is_valid_db_password(pw: &str) -> bool {
             | "xxxx"
             | "****"
             | "***"
-            | "your_password"
-            | "your-password"
     )
+}
+
+fn is_valid_db_password(pw: &str) -> bool {
+    let trimmed = pw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !is_exact_contextual_placeholder("DB_URI_CREDENTIALS", trimmed)
 }
 
 fn is_placeholder_azure_sas(slice: &str) -> bool {
@@ -1021,7 +1155,7 @@ fn is_placeholder_azure_sas(slice: &str) -> bool {
     };
     let rest = &slice[idx + 4..];
     let sig_val = rest.split('&').next().unwrap_or(rest);
-    is_placeholder_secret(sig_val)
+    is_exact_contextual_placeholder("AZURE_SAS_TOKEN", sig_val)
 }
 
 fn decode_base64url(input: &str) -> Option<Vec<u8>> {
@@ -1486,20 +1620,79 @@ fn scan_otp_6digit(text: &str) -> Vec<(usize, usize)> {
             continue;
         };
 
-        // Guard bare `code` against benign programming contexts (`error code`, `status code`, etc.).
+        // Guard bare `code` against benign programming/commerce contexts (`error code`, `product code`, `postal-code`, etc.).
         if kw.as_str().eq_ignore_ascii_case("code") {
-            let prefix_window_start = kw.start().saturating_sub(24);
+            let prefix_window_start = kw.start().saturating_sub(32);
             let mut safe_start = prefix_window_start;
             while !text.is_char_boundary(safe_start) && safe_start < kw.start() {
                 safe_start += 1;
             }
-            let preceding = text[safe_start..kw.start()].trim_end().to_ascii_lowercase();
+            let preceding = text[safe_start..kw.start()]
+                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '_' | '-' | ':' | '.'))
+                .to_ascii_lowercase();
             let benign_prefix = [
-                "error", "status", "exit", "return", "zip", "postal", "country", "area", "color",
-                "colour", "http", "hash", "byte", "char", "op", "source",
+                "error",
+                "status",
+                "exit",
+                "return",
+                "zip",
+                "postal",
+                "country",
+                "area",
+                "color",
+                "colour",
+                "http",
+                "hash",
+                "byte",
+                "char",
+                "op",
+                "source",
+                "product",
+                "coupon",
+                "promo",
+                "discount",
+                "voucher",
+                "referral",
+                "order",
+                "item",
+                "sku",
+                "part",
+                "model",
+                "serial",
+                "batch",
+                "lot",
+                "tracking",
+                "airport",
+                "currency",
+                "language",
+                "state",
+                "region",
+                "branch",
+                "sort",
+                "routing",
+                "swift",
+                "bic",
+                "hex",
+                "rgb",
+                "css",
+                "ansi",
+                "ascii",
+                "unicode",
+                "bar",
+                "qr",
+                "project",
+                "ticket",
+                "ref",
+                "reference",
+                "line",
             ]
             .iter()
-            .any(|w| preceding.ends_with(w));
+            .any(|w| {
+                preceding.ends_with(w)
+                    && (preceding.len() == w.len()
+                        || !preceding.as_bytes()[preceding.len() - w.len() - 1]
+                            .is_ascii_alphanumeric())
+            });
             if benign_prefix {
                 continue;
             }
@@ -1541,7 +1734,7 @@ pub(crate) fn build_masked_preview_for_rule(rule_id: &str, raw: &str) -> String 
             | "CREDIT_CARD_LUHN"
             | "AUTH_BEARER_BASIC_HEADER"
             | "AWS_SECRET_ACCESS_KEY"
-            | "OTP_CONTEXTUAL_CODE"
+            | "OTP_6DIGIT"
     ) {
         return "[REDACTED]".to_string();
     }
@@ -1639,20 +1832,36 @@ pub(crate) fn is_stealth_smuggling_char(ch: char) -> bool {
     )
 }
 
-/// Maps Unicode fullwidth ASCII, Unicode dashes/spaces/punctuation, and single-letter
-/// Cyrillic/Greek Latin confusables (UTS #39) to their ASCII equivalent so homoglyph
-/// obfuscation cannot bypass secret detectors or path scrubbers.
+/// Maps Unicode fullwidth ASCII, Mathematical Alphanumeric Symbols (NFKC Latin/digits),
+/// Unicode dashes/spaces/punctuation, and single-letter Cyrillic/Greek/Armenian/Latin
+/// confusables (UTS #39) to their ASCII equivalent so homoglyph obfuscation cannot
+/// bypass secret detectors or path scrubbers.
 /// Deliberately leaves Arabic script characters untouched (digits handled separately).
 pub(crate) fn fold_confusable_to_ascii(ch: char) -> Option<char> {
     if ch.is_ascii() {
         return None;
     }
     let cp = ch as u32;
+    // Fullwidth ASCII (`！`..`～`)
     if (0xFF01..=0xFF5E).contains(&cp) {
         return Some((cp - 0xFEE0) as u8 as char);
     }
+    // Unicode Mathematical Alphanumeric Symbols (13 Latin styles x 52 letters)
+    if (0x1D400..=0x1D6A3).contains(&cp) {
+        let offset = (cp - 0x1D400) % 52;
+        return Some(if offset < 26 {
+            (b'A' + offset as u8) as char
+        } else {
+            (b'a' + (offset - 26) as u8) as char
+        });
+    }
+    // Unicode Mathematical Alphanumeric Digits (5 styles x 10 digits)
+    if (0x1D7CE..=0x1D7FF).contains(&cp) {
+        return Some((b'0' + ((cp - 0x1D7CE) % 10) as u8) as char);
+    }
     match ch {
         '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' => Some('-'),
+        '\u{FE33}' | '\u{FE34}' | '\u{FE4D}'..='\u{FE4F}' => Some('_'),
         '\u{00A0}'
         | '\u{1680}'
         | '\u{2000}'..='\u{200A}'
@@ -1663,36 +1872,70 @@ pub(crate) fn fold_confusable_to_ascii(ch: char) -> Option<char> {
         '\u{2216}' | '\u{FE68}' => Some('\\'),
         '\u{2024}' => Some('.'),
         '\u{2236}' | '\u{FE55}' => Some(':'),
-        // Cyrillic & Greek uppercase Latin homoglyphs
-        '\u{0410}' | '\u{0391}' => Some('A'),
+        // Letterlike Symbol NFKC holes for Mathematical Script/Fraktur/Double-Struck/Italic
+        '\u{2102}' | '\u{212D}' => Some('C'),
+        '\u{210A}' => Some('g'),
+        '\u{210B}' | '\u{210C}' | '\u{210D}' => Some('H'),
+        '\u{210E}' => Some('h'),
+        '\u{2110}' | '\u{2111}' => Some('I'),
+        '\u{2112}' => Some('L'),
+        '\u{2115}' => Some('N'),
+        '\u{2119}' => Some('P'),
+        '\u{211A}' => Some('Q'),
+        '\u{211B}' | '\u{211C}' | '\u{211D}' => Some('R'),
+        '\u{2124}' | '\u{2128}' => Some('Z'),
+        '\u{212C}' => Some('B'),
+        '\u{212F}' => Some('e'),
+        '\u{2130}' => Some('E'),
+        '\u{2131}' => Some('F'),
+        '\u{2133}' => Some('M'),
+        '\u{2134}' => Some('o'),
+        // Cyrillic, Greek, Roman & Latin-Ext uppercase homoglyphs (UTS #39)
+        '\u{0410}' | '\u{0391}' | '\u{1D00}' => Some('A'),
         '\u{0412}' | '\u{0392}' => Some('B'),
-        '\u{0421}' => Some('C'),
-        '\u{0415}' | '\u{0395}' => Some('E'),
-        '\u{041D}' | '\u{0397}' => Some('H'),
-        '\u{0406}' | '\u{0399}' => Some('I'),
-        '\u{0408}' => Some('J'),
-        '\u{041A}' | '\u{039A}' => Some('K'),
-        '\u{041C}' | '\u{039C}' => Some('M'),
-        '\u{039D}' => Some('N'),
-        '\u{041E}' | '\u{039F}' => Some('O'),
-        '\u{0420}' | '\u{03A1}' => Some('P'),
+        '\u{0421}' | '\u{1D04}' | '\u{216D}' => Some('C'),
+        '\u{0500}' | '\u{1D05}' | '\u{216E}' => Some('D'),
+        '\u{0415}' | '\u{0395}' | '\u{1D07}' => Some('E'),
+        '\u{0262}' => Some('G'),
+        '\u{041D}' | '\u{0397}' | '\u{04BA}' | '\u{029C}' => Some('H'),
+        '\u{0406}' | '\u{0399}' | '\u{04C0}' | '\u{026A}' | '\u{2160}' => Some('I'),
+        '\u{0408}' | '\u{1D0A}' => Some('J'),
+        '\u{041A}' | '\u{039A}' | '\u{1D0B}' => Some('K'),
+        '\u{029F}' | '\u{216C}' => Some('L'),
+        '\u{041C}' | '\u{039C}' | '\u{1D0D}' | '\u{216F}' => Some('M'),
+        '\u{039D}' | '\u{0274}' => Some('N'),
+        '\u{041E}' | '\u{039F}' | '\u{1D0F}' => Some('O'),
+        '\u{0420}' | '\u{03A1}' | '\u{1D18}' => Some('P'),
+        '\u{051A}' => Some('Q'),
+        '\u{0280}' => Some('R'),
         '\u{0405}' => Some('S'),
-        '\u{0422}' | '\u{03A4}' => Some('T'),
-        '\u{0425}' | '\u{03A7}' => Some('X'),
-        '\u{04AE}' | '\u{03A5}' => Some('Y'),
-        '\u{0396}' => Some('Z'),
-        // Cyrillic & Greek lowercase Latin homoglyphs
+        '\u{0422}' | '\u{03A4}' | '\u{1D1B}' => Some('T'),
+        '\u{1D1C}' => Some('U'),
+        '\u{1D20}' | '\u{2164}' => Some('V'),
+        '\u{051C}' | '\u{1D21}' => Some('W'),
+        '\u{0425}' | '\u{03A7}' | '\u{2169}' => Some('X'),
+        '\u{04AE}' | '\u{03A5}' | '\u{028F}' => Some('Y'),
+        '\u{0396}' | '\u{1D22}' => Some('Z'),
+        // Cyrillic, Greek, Armenian, Roman & Latin-Ext lowercase homoglyphs (UTS #39)
         '\u{0430}' | '\u{03B1}' => Some('a'),
-        '\u{0441}' => Some('c'),
+        '\u{0441}' | '\u{04AB}' => Some('c'),
+        '\u{0501}' => Some('d'),
         '\u{0435}' | '\u{03B5}' => Some('e'),
-        '\u{0456}' | '\u{03B9}' => Some('i'),
+        '\u{0261}' => Some('g'),
+        '\u{04BB}' | '\u{0570}' => Some('h'),
+        '\u{0456}' | '\u{03B9}' | '\u{0131}' | '\u{2170}' => Some('i'),
         '\u{0458}' => Some('j'),
         '\u{043A}' | '\u{03BA}' => Some('k'),
-        '\u{043E}' | '\u{03BF}' => Some('o'),
+        '\u{04CF}' | '\u{217C}' => Some('l'),
+        '\u{217F}' => Some('m'),
+        '\u{0578}' => Some('n'),
+        '\u{043E}' | '\u{03BF}' | '\u{0585}' => Some('o'),
         '\u{0440}' | '\u{03C1}' => Some('p'),
+        '\u{051B}' => Some('q'),
         '\u{0455}' => Some('s'),
-        '\u{03C5}' => Some('u'),
-        '\u{03BD}' => Some('v'),
+        '\u{03C5}' | '\u{057D}' => Some('u'),
+        '\u{03BD}' | '\u{0475}' => Some('v'),
+        '\u{051D}' => Some('w'),
         '\u{0445}' | '\u{03C7}' => Some('x'),
         '\u{0443}' => Some('y'),
         _ => None,
@@ -1805,18 +2048,22 @@ enum DecodedJsonUnicode {
     Emit(char),
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn parse_4_hex_json_escape(bytes: &[u8]) -> Option<DecodedJsonUnicode> {
     if bytes.len() < 4 {
         return None;
     }
     let mut val = 0u32;
     for &b in &bytes[..4] {
-        let d = match b {
-            b'0'..=b'9' => (b - b'0') as u32,
-            b'a'..=b'f' => (b - b'a' + 10) as u32,
-            b'A'..=b'F' => (b - b'A' + 10) as u32,
-            _ => return None,
-        };
+        let d = u32::from(hex_nibble(b)?);
         val = (val << 4) | d;
     }
     let ch = char::from_u32(val)?;
@@ -1833,9 +2080,71 @@ fn parse_4_hex_json_escape(bytes: &[u8]) -> Option<DecodedJsonUnicode> {
     }
 }
 
-/// Builds a sparse-mapped view with stealth characters stripped, homoglyphs/fullwidth/dashes
-/// folded to ASCII, and optionally JSON/shell escapes (`\n`, `\r`, `\t`, `\/`, `\\+"`,
-/// `\uXXXX`, `\<newline>`) decoded back to their underlying ASCII characters.
+fn parse_2_hex_percent_escape(bytes: &[u8]) -> Option<DecodedJsonUnicode> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let hi = hex_nibble(bytes[0])?;
+    let lo = hex_nibble(bytes[1])?;
+    let val = (hi << 4) | lo;
+    if (val < 0x20 && !matches!(val, b'\t' | b'\n' | b'\r')) || val == 0x7F {
+        return Some(DecodedJsonUnicode::Strip);
+    }
+    if (0x20..=0x7E).contains(&val) || matches!(val, b'\t' | b'\n' | b'\r') {
+        Some(DecodedJsonUnicode::Emit(val as char))
+    } else {
+        None
+    }
+}
+
+/// Returns the byte length of a well-formed ANSI CSI (`\x1b\[[0-9:;<=>?]*[ -/]*[@-~]`) or
+/// bounded ANSI OSC (`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`) escape sequence starting at `bytes[0] == 0x1B`.
+/// Returns `None` for unclosed sequences so an attacker cannot hide trailing secrets behind `\x1b]`.
+fn ansi_escape_sequence_len(bytes: &[u8]) -> Option<usize> {
+    const MAX_OSC_BYTES: usize = 4096;
+    if bytes.len() < 2 || bytes[0] != 0x1B {
+        return None;
+    }
+    match bytes[1] {
+        b'[' => {
+            let mut j = 2usize;
+            while j < bytes.len() && (0x30..=0x3F).contains(&bytes[j]) {
+                j += 1;
+            }
+            while j < bytes.len() && (0x20..=0x2F).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && (0x40..=0x7E).contains(&bytes[j]) {
+                Some(j + 1)
+            } else {
+                None
+            }
+        }
+        b']' => {
+            let limit = bytes.len().min(MAX_OSC_BYTES);
+            let mut j = 2usize;
+            while j < limit {
+                if bytes[j] == 0x07 {
+                    return Some(j + 1);
+                }
+                if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                    return Some(j + 2);
+                }
+                if bytes[j] == 0x1B {
+                    return None;
+                }
+                j += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Builds a sparse-mapped view with ANSI CSI/OSC and stealth characters stripped,
+/// homoglyphs/fullwidth/math/dashes folded to ASCII, and optionally JSON/shell/PowerShell/URL
+/// escapes (`\n`, `\r`, `\t`, `\/`, `\\+"`, `\uXXXX`, `\<newline>`, `` `<newline> ``, `%XX`)
+/// decoded back to ASCII.
 pub(crate) fn build_normalized_view(text: &str, decode_escapes: bool) -> MappedView {
     let mut view = MappedView::new(text.len());
     let bytes = text.as_bytes();
@@ -1843,6 +2152,42 @@ pub(crate) fn build_normalized_view(text: &str, decode_escapes: bool) -> MappedV
     let mut i = 0usize;
 
     while i < len {
+        // Strip ANSI CSI / OSC escape sequences while preserving exact original span mapping
+        // so terminal-colored or OSC-hyperlink-split secrets are detected by `scan_secrets`.
+        if bytes[i] == 0x1B {
+            if let Some(esc_len) = ansi_escape_sequence_len(&bytes[i..]) {
+                i += esc_len;
+                continue;
+            }
+        }
+
+        if decode_escapes && bytes[i] == b'`' {
+            // PowerShell backtick line continuation (`` ` `` + `\n` or `\r\n`): join split token!
+            if i + 1 < len && bytes[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < len && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                i += 3;
+                continue;
+            }
+        }
+
+        if decode_escapes && bytes[i] == b'%' && i + 3 <= len {
+            match parse_2_hex_percent_escape(&bytes[i + 1..i + 3]) {
+                Some(DecodedJsonUnicode::Strip) => {
+                    i += 3;
+                    continue;
+                }
+                Some(DecodedJsonUnicode::Emit(decoded)) => {
+                    view.push_mapped_char(i, i + 3, decoded);
+                    i += 3;
+                    continue;
+                }
+                None => {}
+            }
+        }
+
         if decode_escapes && bytes[i] == b'\\' {
             // Count consecutive backslashes so single-, double-, or N-escaped JSON tokens decode cleanly.
             let mut bs_end = i;
@@ -1964,6 +2309,122 @@ fn has_non_alnum_right(text: &str, end: usize) -> bool {
     !text.as_bytes()[end].is_ascii_alphanumeric()
 }
 
+/// Right boundary for uppercase-only fixed-length AWS key IDs (`AKIA`/`ASIA` + 16 `[0-9A-Z]`):
+/// rejects continuation into longer uppercase/digit identifiers (e.g. `ASIAPACIFICCONFERENCE`),
+/// while still catching lowercase suffixes like `AKIAIOSFODNN7REALKEYprod`.
+fn has_non_upper_digit_right(text: &str, end: usize) -> bool {
+    if end >= text.len() {
+        return true;
+    }
+    let next = text.as_bytes()[end];
+    !next.is_ascii_uppercase() && !next.is_ascii_digit()
+}
+
+/// Strips literal whitespace and JSON-escaped `\n`/`\r` from a private-key body segment
+/// so we can check whether the ENTIRE body is strictly an exact `[REDACTED:...]` placeholder.
+fn strip_key_body_separators(raw_body: &str) -> String {
+    let mut out = String::with_capacity(raw_body.len());
+    let bytes = raw_body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let mut bs_end = i;
+            while bs_end < bytes.len() && bytes[bs_end] == b'\\' {
+                bs_end += 1;
+            }
+            if bs_end < bytes.len() && matches!(bytes[bs_end], b'n' | b'r' | b't') {
+                i = bs_end + 1;
+                continue;
+            }
+        }
+        let Some(ch) = raw_body[i..].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Validates and optionally narrows a `RuleValidator::PrivateKeyBlock` match (PEM, OpenSSH,
+/// PuTTY, or GCP service-account `private_key`).
+///
+/// Never drops a block merely because `[REDACTED:` appears as a substring inside or before it:
+/// - Narrows unclosed PuTTY header poisoning (`PuTTY-User-Key-File-...\n[REDACTED:x]\nPuTTY-User-Key-File-...`)
+///   to the real key block.
+/// - Inspects BOTH the body between header/footer AND any trailing material after `-----END ...-----`
+///   (e.g. inside a JSON `"private_key"` string), skipping ONLY when the entire value contains zero
+///   key material (empty or strictly a single exact `[REDACTED:...]` marker with empty trailing tail).
+fn validate_and_narrow_private_key_block(
+    start: usize,
+    end: usize,
+    slice: &str,
+) -> Option<(usize, usize)> {
+    let mut adj_start = start;
+    let mut block = slice;
+
+    // If an unclosed `PuTTY-User-Key-File-` header with a fake `[REDACTED:...]` marker preceded
+    // a real PuTTY key, narrow `start` to the real key block so the real key is cleanly redacted.
+    if block.starts_with("PuTTY-User-Key-File-") {
+        if let Some(next_rel) = block[1..].rfind("PuTTY-User-Key-File-") {
+            let split_at = 1 + next_rel;
+            let prefix = &block[..split_at];
+            let prefix_body = prefix
+                .find('\n')
+                .or_else(|| prefix.find("\\n"))
+                .map_or("", |idx| &prefix[idx..]);
+            let cleaned_prefix = strip_key_body_separators(prefix_body);
+            if cleaned_prefix.is_empty() || is_exact_redacted_marker(&cleaned_prefix) {
+                adj_start += split_at;
+                block = &block[split_at..];
+            }
+        }
+    }
+
+    // Extract the inner body between the BEGIN header line and optional END footer line,
+    // plus any trailing material after the first `-----END ...-----` footer (e.g. inside a
+    // GCP JSON `"private_key"` string value).
+    let (body, trailing) = if let Some(begin_pos) = block.find("-----BEGIN ") {
+        let after_begin = &block[begin_pos + 11..];
+        let header_end = after_begin.find("-----")?;
+        let after_header = &after_begin[header_end + 5..];
+        match after_header.find("-----END ") {
+            Some(end_pos) => {
+                let before_footer = &after_header[..end_pos];
+                let after_end_tag = &after_header[end_pos + 9..];
+                let after_footer = match after_end_tag.find("-----") {
+                    Some(footer_end) => after_end_tag[footer_end + 5..].trim_end_matches('"'),
+                    None => after_end_tag.trim_end_matches('"'),
+                };
+                (before_footer, after_footer)
+            }
+            None => (after_header.trim_end_matches('"'), ""),
+        }
+    } else if block.starts_with("PuTTY-User-Key-File-") {
+        let b = block
+            .find('\n')
+            .or_else(|| block.find("\\n"))
+            .map_or("", |idx| &block[idx..]);
+        (b, "")
+    } else {
+        (block, "")
+    };
+
+    let cleaned_trailing = strip_key_body_separators(trailing);
+    if !cleaned_trailing.is_empty() {
+        return Some((adj_start, end));
+    }
+
+    let cleaned = strip_key_body_separators(body);
+    if cleaned.is_empty() || is_exact_redacted_marker(&cleaned) {
+        return None;
+    }
+
+    Some((adj_start, end))
+}
+
 fn run_compiled_regex_rule(
     rule: &CompiledRegexRule,
     text: &str,
@@ -1996,7 +2457,7 @@ fn run_compiled_regex_rule(
             }
 
             let chosen = caps.get(1).unwrap_or(full);
-            if is_placeholder_secret(chosen.as_str()) {
+            if is_exact_contextual_placeholder(rule.id, chosen.as_str()) {
                 continue;
             }
             candidates.push(RawCandidate {
@@ -2009,11 +2470,13 @@ fn run_compiled_regex_rule(
         }
     } else {
         for mat in rule.regex.find_iter(text) {
-            let start = mat.start();
-            let end = mat.end();
+            let mut start = mat.start();
+            let mut end = mat.end();
             if matches!(
                 rule.validator,
-                RuleValidator::NonAlnumLeft | RuleValidator::NonAlnumBoth
+                RuleValidator::NonAlnumLeft
+                    | RuleValidator::NonAlnumBoth
+                    | RuleValidator::AwsKeyBoundary
             ) && !has_non_alnum_left(text, start)
             {
                 continue;
@@ -2021,16 +2484,27 @@ fn run_compiled_regex_rule(
             if rule.validator == RuleValidator::NonAlnumBoth && !has_non_alnum_right(text, end) {
                 continue;
             }
+            if rule.validator == RuleValidator::AwsKeyBoundary
+                && !has_non_upper_digit_right(text, end)
+            {
+                continue;
+            }
             let slice = mat.as_str();
             if rule.validator == RuleValidator::PrivateKeyBlock {
-                if slice.contains("[REDACTED:") {
+                let Some((adj_start, adj_end)) =
+                    validate_and_narrow_private_key_block(start, end, slice)
+                else {
                     continue;
-                }
+                };
+                start = adj_start;
+                end = adj_end;
             } else if rule.validator == RuleValidator::AzureSasSig {
                 if is_placeholder_azure_sas(slice) {
                     continue;
                 }
-            } else if is_placeholder_secret(slice) {
+            } else if is_canonical_doc_fixture(rule.id, slice)
+                || is_exact_redacted_marker(slice.trim())
+            {
                 continue;
             }
             if rule.validator == RuleValidator::JwtHeader && !is_valid_jwt(slice) {
@@ -2049,6 +2523,130 @@ fn run_compiled_regex_rule(
 
 fn is_base64url_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_base64_candidate_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'=')
+}
+
+/// Strictly decodes a standard (`+/`) or URL-safe (`-_`) Base64 candidate token without mixing
+/// alphabets, returning `None` if malformed, non-UTF-8, or containing binary control bytes.
+fn decode_base64_utf8_candidate(token: &str) -> Option<String> {
+    let bytes = token.as_bytes();
+    if bytes.len() < 32 {
+        return None;
+    }
+    // Skip pure hex strings (SHA-256 hashes, git commits) and pure alphabetic words.
+    if bytes.iter().all(|b| b.is_ascii_hexdigit()) || bytes.iter().all(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+
+    let mut has_std = false;
+    let mut has_url = false;
+    let mut pad_count = 0usize;
+    let mut saw_pad = false;
+    for &b in bytes {
+        if b == b'=' {
+            saw_pad = true;
+            pad_count += 1;
+            if pad_count > 2 {
+                return None;
+            }
+            continue;
+        }
+        if saw_pad {
+            return None;
+        }
+        if b == b'+' || b == b'/' {
+            has_std = true;
+        } else if b == b'-' || b == b'_' {
+            has_url = true;
+        }
+    }
+    if has_std && has_url {
+        return None;
+    }
+
+    let decoded = decode_base64url(token)?;
+    if decoded.len() < 16 {
+        return None;
+    }
+    // Reject binary blobs containing disallowed ASCII control bytes (keeps \t, \n, \r).
+    if decoded
+        .iter()
+        .any(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F)
+    {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Bounded depth-1 Base64 candidate decode-and-rescan for Kubernetes `Secret` YAML,
+/// Docker auth configs, and `.env` blobs. Strictly bounded in token count and decoded bytes
+/// to guarantee linear time and zero DoS amplification.
+fn scan_base64_encoded_secrets(text: &str, candidates: &mut Vec<RawCandidate>) {
+    const MIN_B64_TOKEN_BYTES: usize = 32;
+    const MAX_B64_TOKEN_BYTES: usize = 16 * 1024;
+    const MAX_B64_CANDIDATES: usize = 256;
+    const MAX_B64_TOTAL_DECODED_BYTES: usize = 256 * 1024;
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    if len < MIN_B64_TOKEN_BYTES {
+        return;
+    }
+
+    let existing_spans: Vec<(usize, usize)> = candidates.iter().map(|c| (c.start, c.end)).collect();
+
+    let mut decoded_tokens = 0usize;
+    let mut total_decoded_bytes = 0usize;
+    let mut i = 0usize;
+
+    while i < len
+        && decoded_tokens < MAX_B64_CANDIDATES
+        && total_decoded_bytes < MAX_B64_TOTAL_DECODED_BYTES
+    {
+        if !is_base64_candidate_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let tok_start = i;
+        while i < len && is_base64_candidate_byte(bytes[i]) {
+            i += 1;
+        }
+        let tok_end = i;
+        let tok_len = tok_end - tok_start;
+        if !(MIN_B64_TOKEN_BYTES..=MAX_B64_TOKEN_BYTES).contains(&tok_len) {
+            continue;
+        }
+        // Skip runs already covered by an existing raw secret match (e.g. PEM body or JWT).
+        if existing_spans
+            .iter()
+            .any(|&(s, e)| tok_start < e && s < tok_end)
+        {
+            continue;
+        }
+
+        let token = &text[tok_start..tok_end];
+        let Some(decoded_str) = decode_base64_utf8_candidate(token) else {
+            continue;
+        };
+
+        decoded_tokens += 1;
+        total_decoded_bytes = total_decoded_bytes.saturating_add(decoded_str.len());
+
+        let inner_hits = collect_raw_candidates(&decoded_str);
+        if let Some(best) = inner_hits.into_iter().min_by_key(|c| c.priority) {
+            candidates.push(RawCandidate {
+                rule_id: best.rule_id,
+                category: best.category,
+                priority: best.priority,
+                start: tok_start,
+                end: tok_end,
+            });
+        }
+    }
 }
 
 /// Sound necessary-condition byte guard for `DISCORD_BOT_TOKEN`:
@@ -2140,8 +2738,9 @@ pub(crate) fn scan_secrets_impl(text: &str) -> Vec<SecretMatch> {
 
     let mut candidates = collect_raw_candidates(text);
 
-    // Defeat zero-width, Unicode Tag, BiDi, fullwidth, dash, and Cyrillic/Greek homoglyph
-    // smuggling while mapping matched byte spans back onto exact original UTF-8 boundaries.
+    // Defeat zero-width, Unicode Tag, BiDi, fullwidth, math alphanumeric, dash, and
+    // Cyrillic/Greek homoglyph smuggling while mapping matched byte spans back onto exact
+    // original UTF-8 boundaries.
     let has_confusables = has_stealth_or_confusable(text);
     if has_confusables {
         let view = build_normalized_view(text, false);
@@ -2156,9 +2755,11 @@ pub(crate) fn scan_secrets_impl(text: &str) -> Vec<SecretMatch> {
         }
     }
 
-    // Defeat JSON-escaped (`\n`, `\r`, `\t`, `\/`, `\\\"`, `\uXXXX`) and shell line-continuation
-    // (`\<newline>`) split-token bypasses, also combining homoglyph/stealth folding if present.
-    if text.as_bytes().contains(&b'\\') {
+    // Defeat JSON-escaped (`\n`, `\r`, `\t`, `\/`, `\\\"`, `\uXXXX`), shell (`\<newline>`),
+    // PowerShell (`` `<newline> ``), and URL percent-encoded (`%XX`) split/obfuscated bypasses,
+    // also combining homoglyph/stealth folding if present.
+    let raw_bytes = text.as_bytes();
+    if raw_bytes.contains(&b'\\') || raw_bytes.contains(&b'`') || raw_bytes.contains(&b'%') {
         let view = build_normalized_view(text, true);
         if !view.text.is_empty() && view.text != text {
             for mut decoded in collect_raw_candidates(&view.text) {
@@ -2170,6 +2771,9 @@ pub(crate) fn scan_secrets_impl(text: &str) -> Vec<SecretMatch> {
             }
         }
     }
+
+    // Bounded depth-1 Base64 candidate decode-and-rescan (Kubernetes Secret YAML / .env blobs).
+    scan_base64_encoded_secrets(text, &mut candidates);
 
     // Filter strictly to valid UTF-8 non-empty ranges.
     candidates.retain(|c| {

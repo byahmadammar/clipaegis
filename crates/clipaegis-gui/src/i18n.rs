@@ -358,8 +358,10 @@ pub fn is_arabic_char(ch: char) -> bool {
         ch,
         '\u{0600}'..='\u{06FF}'
             | '\u{0750}'..='\u{077F}'
+            | '\u{0870}'..='\u{089F}'
             | '\u{08A0}'..='\u{08FF}'
             | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFC}'
     )
 }
 
@@ -412,6 +414,11 @@ fn prewrap_arabic_paragraphs(text: &str, font_size: f32, max_width: f32) -> Stri
 
 /// Builds a `LayoutJob` that isolates Arabic runs and Latin/digit runs into separate unmerged
 /// `LayoutSection`s so `harfrust` shapes Arabic RTL and keeps ASCII/digits LTR without reversal.
+///
+/// When `rtl_align` is `true` on a mixed line containing BOTH Arabic and Latin/digit runs,
+/// visual run order is reversed per line (with inter-run horizontal whitespace isolated cleanly)
+/// so right-aligned reading order flows naturally from right to left while preserving LTR order
+/// inside each Latin/digit token.
 pub fn bidi_layout_job(
     text: &str,
     font_id: FontId,
@@ -447,6 +454,7 @@ pub fn bidi_layout_job(
             continue;
         }
 
+        let mut logical_runs: Vec<(&str, Option<bool>)> = Vec::new();
         let mut run_start = 0usize;
         let mut current_is_arabic: Option<bool> = None;
 
@@ -463,7 +471,7 @@ pub fn bidi_layout_job(
 
             if let (Some(prev), Some(next)) = (current_is_arabic, char_class) {
                 if prev != next && idx > run_start {
-                    push_unmerged_section(&mut job, &line[run_start..idx], format.clone());
+                    logical_runs.push((&line[run_start..idx], Some(prev)));
                     run_start = idx;
                     current_is_arabic = Some(next);
                 }
@@ -473,7 +481,38 @@ pub fn bidi_layout_job(
         }
 
         if run_start < line.len() {
-            push_unmerged_section(&mut job, &line[run_start..], format.clone());
+            logical_runs.push((&line[run_start..], current_is_arabic));
+        }
+
+        let has_arabic = logical_runs.iter().any(|(_, dir)| *dir == Some(true));
+        let has_ltr = logical_runs.iter().any(|(_, dir)| *dir == Some(false));
+
+        if rtl_align && has_arabic && has_ltr && logical_runs.len() > 1 {
+            // Split leading/trailing horizontal spaces off each directional run into neutral
+            // boundary segments so reversing visual order never glues adjacent runs together.
+            let mut visual_parts: Vec<&str> = Vec::with_capacity(logical_runs.len() * 2);
+            for (seg, _) in logical_runs {
+                let trimmed_start = seg.trim_start_matches([' ', '\t']);
+                let lead_len = seg.len() - trimmed_start.len();
+                if lead_len > 0 {
+                    visual_parts.push(&seg[..lead_len]);
+                }
+                let core = trimmed_start.trim_end_matches([' ', '\t']);
+                if !core.is_empty() {
+                    visual_parts.push(core);
+                }
+                let trail_start = lead_len + core.len();
+                if trail_start < seg.len() {
+                    visual_parts.push(&seg[trail_start..]);
+                }
+            }
+            for seg in visual_parts.into_iter().rev() {
+                push_unmerged_section(&mut job, seg, format.clone());
+            }
+        } else {
+            for (seg, _) in logical_runs {
+                push_unmerged_section(&mut job, seg, format.clone());
+            }
         }
     }
 

@@ -1,6 +1,12 @@
 use std::sync::OnceLock;
 
+use sha2::{Digest, Sha256};
+
 const BIP39_RAW: &str = include_str!("bip39_english.txt");
+
+/// Maximum SHA-256 checksum probes performed per `scan_bip39_phrases` call so even
+/// multi-megabyte wordlist dumps stay strictly linear-time.
+const MAX_BIP39_CHECKSUM_PROBES: usize = 8192;
 
 /// Conversational English function/grammar words that happen to exist in the
 /// 2048-word BIP-39 list. Ordinary lowercase English prose sentences rely
@@ -12,12 +18,12 @@ pub(crate) const PROSE_GRAMMAR_WORDS: &[&str] = &[
 ];
 
 /// Context words in BIP-39 that commonly precede or trail an inline mnemonic without
-/// punctuation (e.g. `seed phrase abandon ability ...` or `... accident wallet`).
+/// punctuation (e.g. `seed phrase abandon ability ...`, `master abandon ...`, or `... wallet`).
 /// Must remain strictly lexicographically sorted for `binary_search`.
 pub(crate) const CONTEXT_PREFIX_WORDS: &[&str] = &[
-    "account", "copy", "end", "keep", "key", "list", "never", "note", "now", "phrase", "please",
-    "private", "remember", "safe", "save", "secret", "seed", "test", "token", "vault", "verify",
-    "wallet", "word", "write",
+    "account", "copy", "end", "hidden", "keep", "key", "list", "master", "metal", "never", "note",
+    "now", "paper", "phrase", "please", "private", "real", "remember", "safe", "save", "secret",
+    "seed", "test", "token", "vault", "verify", "wallet", "word", "write",
 ];
 
 pub(crate) fn wordlist() -> &'static [&'static str] {
@@ -74,16 +80,23 @@ fn wordlist_letter_ranges() -> &'static [(usize, usize); 26] {
     })
 }
 
-fn is_in_wordlist_lower(lower: &str) -> bool {
+fn bip39_word_index_lower(lower: &str) -> Option<u16> {
     let first = lower.as_bytes()[0];
     if !first.is_ascii_lowercase() {
-        return false;
+        return None;
     }
     let (start, end) = wordlist_letter_ranges()[(first - b'a') as usize];
     if start >= end {
-        return false;
+        return None;
     }
-    wordlist()[start..end].binary_search(&lower).is_ok()
+    wordlist()[start..end]
+        .binary_search(&lower)
+        .ok()
+        .and_then(|rel| u16::try_from(start + rel).ok())
+}
+
+fn is_in_wordlist_lower(lower: &str) -> bool {
+    bip39_word_index_lower(lower).is_some()
 }
 
 pub(crate) fn is_bip39_word(word: &str) -> bool {
@@ -94,6 +107,14 @@ pub(crate) fn is_bip39_word(word: &str) -> bool {
         return false;
     };
     is_in_wordlist_lower(lower)
+}
+
+fn lookup_word_meta(word: &str) -> Option<(u16, bool)> {
+    let (buf, len) = normalize_bip39_word(word)?;
+    let lower = std::str::from_utf8(&buf[..len]).ok()?;
+    let idx = bip39_word_index_lower(lower)?;
+    let is_prose = PROSE_GRAMMAR_WORDS.binary_search(&lower).is_ok();
+    Some((idx, is_prose))
 }
 
 fn is_context_prefix_word(word: &str) -> bool {
@@ -108,6 +129,35 @@ fn is_context_prefix_word(word: &str) -> bool {
 
 fn is_valid_mnemonic_length(count: usize) -> bool {
     matches!(count, 12 | 15 | 18 | 21 | 24)
+}
+
+/// Validates a true BIP-39 SHA-256 checksum over 12/15/18/21/24 11-bit wordlist indices.
+pub(crate) fn verify_bip39_checksum(indices: &[u16]) -> bool {
+    let count = indices.len();
+    if !is_valid_mnemonic_length(count) {
+        return false;
+    }
+    let cs_bits = count / 3; // 4, 5, 6, 7, or 8 bits
+    let ent_bytes = (count * 11 - cs_bits) / 8; // 16, 20, 24, 28, or 32 bytes
+
+    // Pack `count * 11` bits into a 33-byte stack buffer (max 24 * 11 = 264 bits = 33 bytes).
+    let mut packed = [0u8; 33];
+    let mut bit_pos = 0usize;
+    for &idx in indices {
+        if idx >= 2048 {
+            return false;
+        }
+        for shift in (0..11).rev() {
+            let bit = ((idx >> shift) & 1) as u8;
+            packed[bit_pos / 8] |= bit << (7 - (bit_pos % 8));
+            bit_pos += 1;
+        }
+    }
+
+    let hash = Sha256::digest(&packed[..ent_bytes]);
+    let expected_cs = hash[0] >> (8 - cs_bits);
+    let actual_cs = packed[ent_bytes] >> (8 - cs_bits);
+    actual_cs == expected_cs
 }
 
 #[derive(Clone, Copy)]
@@ -182,11 +232,80 @@ fn is_clause_delimiter(ch: char) -> bool {
     )
 }
 
-fn check_and_push_run(run: &[WordSpan<'_>], out: &mut Vec<(usize, usize)>) {
+fn check_and_push_run(
+    run: &[WordSpan<'_>],
+    out: &mut Vec<(usize, usize)>,
+    checksum_budget: &mut usize,
+) {
     if run.len() < 12 {
         return;
     }
 
+    // Tier 1: True BIP-39 SHA-256 checksum sliding window (longest valid mnemonic first).
+    // Catches valid cryptographic seed phrases embedded inside arbitrary BIP-39 word runs
+    // regardless of preceding/trailing words (e.g. `master <12 words>` or prose prefix).
+    if *checksum_budget > 0 {
+        let mut indices = Vec::with_capacity(run.len());
+        let mut prose_flags = Vec::with_capacity(run.len());
+        let mut all_valid = true;
+        for tok in run {
+            if let Some((idx, is_prose)) = lookup_word_meta(tok.word) {
+                indices.push(idx);
+                prose_flags.push(is_prose);
+            } else {
+                all_valid = false;
+                break;
+            }
+        }
+
+        if all_valid {
+            let mut matched_any_checksum = false;
+            let mut pos = 0usize;
+            while pos + 12 <= run.len() && *checksum_budget > 0 {
+                let mut found_len = 0usize;
+                for win_len in [24usize, 21, 18, 15, 12] {
+                    if pos + win_len > run.len() || *checksum_budget == 0 {
+                        continue;
+                    }
+                    let slice = &indices[pos..pos + win_len];
+                    let first_idx = slice[0];
+                    if slice.iter().all(|&w| w == first_idx) {
+                        continue;
+                    }
+                    let prose_hits = prose_flags[pos..pos + win_len]
+                        .iter()
+                        .filter(|&&p| p)
+                        .count();
+                    if prose_hits * 3 >= win_len {
+                        continue;
+                    }
+                    *checksum_budget = checksum_budget.saturating_sub(1);
+                    if verify_bip39_checksum(slice) {
+                        found_len = win_len;
+                        break;
+                    }
+                }
+
+                if found_len > 0 {
+                    let sub = &run[pos..pos + found_len];
+                    if let (Some(first), Some(last)) = (sub.first(), sub.last()) {
+                        out.push((first.start, last.end));
+                    }
+                    matched_any_checksum = true;
+                    pos += found_len;
+                } else {
+                    pos += 1;
+                }
+            }
+
+            if matched_any_checksum {
+                return;
+            }
+        }
+    }
+
+    // Tier 2: Exact-length / context-trimmed structural fallback for Electrum/non-checksum
+    // or single-typo mnemonics.
     if validate_mnemonic_tokens(run) {
         if let (Some(first), Some(last)) = (run.first(), run.last()) {
             out.push((first.start, last.end));
@@ -195,7 +314,7 @@ fn check_and_push_run(run: &[WordSpan<'_>], out: &mut Vec<(usize, usize)>) {
     }
 
     // Handle 1-2 leading and/or trailing BIP-39 context words like
-    // `seed phrase <12 words>` or `<12 words> wallet`.
+    // `seed phrase <12 words>`, `master <12 words>`, or `<12 words> wallet`.
     for trim_prefix in 0..=2 {
         for trim_suffix in 0..=2 {
             if trim_prefix == 0 && trim_suffix == 0 {
@@ -225,6 +344,7 @@ fn scan_clause_runs(
     clause_start: usize,
     clause_end: usize,
     out: &mut Vec<(usize, usize)>,
+    checksum_budget: &mut usize,
 ) {
     let slice = &text[clause_start..clause_end];
     if slice.trim().is_empty() {
@@ -310,7 +430,7 @@ fn scan_clause_runs(
                 tok.word = stripped;
                 tok.end -= 1;
                 current_run.push(tok);
-                check_and_push_run(&current_run, out);
+                check_and_push_run(&current_run, out, checksum_budget);
                 current_run.clear();
                 continue;
             }
@@ -319,11 +439,11 @@ fn scan_clause_runs(
         if is_bip39_word(tok.word) {
             current_run.push(tok);
         } else {
-            check_and_push_run(&current_run, out);
+            check_and_push_run(&current_run, out, checksum_budget);
             current_run.clear();
         }
     }
-    check_and_push_run(&current_run, out);
+    check_and_push_run(&current_run, out, checksum_budget);
 }
 
 fn strip_inline_number_prefix(token: &str) -> Option<(usize, &str, usize)> {
@@ -345,11 +465,64 @@ fn strip_inline_number_prefix(token: &str) -> Option<(usize, &str, usize)> {
     Some((num, rest, rest_offset))
 }
 
-fn scan_inline_numbered_and_delimited_line<'a>(
-    text: &'a str,
+fn scan_char_delimited_line<'a>(
+    slice: &'a str,
+    line_start: usize,
+    delim: char,
+    out: &mut Vec<(usize, usize)>,
+    checksum_budget: &mut usize,
+) {
+    let mut run: Vec<WordSpan<'a>> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut process_segment = |seg_s: usize, seg_e: usize, run: &mut Vec<WordSpan<'a>>| {
+        let raw_seg = &slice[seg_s..seg_e];
+        let mut inner_s = 0usize;
+        let mut inner_e = raw_seg.len();
+        while inner_s < inner_e {
+            let b = raw_seg.as_bytes()[inner_s];
+            if b.is_ascii_whitespace() || matches!(b, b'[' | b'(' | b'{' | b'"' | b'\'') {
+                inner_s += 1;
+            } else {
+                break;
+            }
+        }
+        while inner_e > inner_s {
+            let b = raw_seg.as_bytes()[inner_e - 1];
+            if b.is_ascii_whitespace() || matches!(b, b']' | b')' | b'}' | b'"' | b'\'' | b';') {
+                inner_e -= 1;
+            } else {
+                break;
+            }
+        }
+        let cand = &raw_seg[inner_s..inner_e];
+        if is_bip39_word(cand) {
+            run.push(WordSpan {
+                word: cand,
+                start: line_start + seg_s + inner_s,
+                end: line_start + seg_s + inner_e,
+            });
+        } else {
+            check_and_push_run(run, out, checksum_budget);
+            run.clear();
+        }
+    };
+
+    for (rel_idx, ch) in slice.char_indices() {
+        if ch == delim {
+            process_segment(seg_start, rel_idx, &mut run);
+            seg_start = rel_idx + delim.len_utf8();
+        }
+    }
+    process_segment(seg_start, slice.len(), &mut run);
+    check_and_push_run(&run, out, checksum_budget);
+}
+
+fn scan_inline_numbered_and_delimited_line(
+    text: &str,
     line_start: usize,
     line_end: usize,
     out: &mut Vec<(usize, usize)>,
+    checksum_budget: &mut usize,
 ) {
     let slice = &text[line_start..line_end];
     if slice.len() < 47 {
@@ -360,7 +533,8 @@ fn scan_inline_numbered_and_delimited_line<'a>(
     let has_one = bytes.contains(&b'1');
     let has_comma = bytes.contains(&b',');
     let has_hyphen = bytes.contains(&b'-');
-    if !has_one && !has_comma && !has_hyphen {
+    let has_pipe = bytes.contains(&b'|');
+    if !has_one && !has_comma && !has_hyphen && !has_pipe {
         return;
     }
 
@@ -400,12 +574,14 @@ fn scan_inline_numbered_and_delimited_line<'a>(
             if let Some((num, attached, rest_off)) = strip_inline_number_prefix(cur.word) {
                 if num == expected_num {
                     if !attached.is_empty() {
-                        let cand = attached.trim_end_matches([',', ';', '.']);
-                        if is_bip39_word(cand) {
+                        let cand =
+                            attached.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | '.'));
+                        if !cand.is_empty() && is_bip39_word(cand) {
+                            let lead = attached.find(cand).unwrap_or(0);
                             numbered_words.push(WordSpan {
                                 word: cand,
-                                start: cur.start + rest_off,
-                                end: cur.start + rest_off + cand.len(),
+                                start: cur.start + rest_off + lead,
+                                end: cur.start + rest_off + lead + cand.len(),
                             });
                             expected_num += 1;
                             idx += 1;
@@ -413,12 +589,15 @@ fn scan_inline_numbered_and_delimited_line<'a>(
                         }
                     } else if idx + 1 < raw_tokens.len() {
                         let next_tok = raw_tokens[idx + 1];
-                        let cand = next_tok.word.trim_end_matches([',', ';', '.']);
-                        if is_bip39_word(cand) {
+                        let cand = next_tok
+                            .word
+                            .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | '.'));
+                        if !cand.is_empty() && is_bip39_word(cand) {
+                            let lead = next_tok.word.find(cand).unwrap_or(0);
                             numbered_words.push(WordSpan {
                                 word: cand,
-                                start: next_tok.start,
-                                end: next_tok.start + cand.len(),
+                                start: next_tok.start + lead,
+                                end: next_tok.start + lead + cand.len(),
                             });
                             expected_num += 1;
                             idx += 2;
@@ -446,54 +625,15 @@ fn scan_inline_numbered_and_delimited_line<'a>(
     // 2. Comma-separated / JSON-array BIP-39 sequences:
     //    `abandon, ability, ..., accident` or `["abandon", "ability", ..., "accident"]`.
     if has_comma {
-        let mut comma_run: Vec<WordSpan<'_>> = Vec::new();
-        let mut seg_start = 0usize;
-        let mut process_segment = |seg_s: usize, seg_e: usize, run: &mut Vec<WordSpan<'a>>| {
-            let raw_seg = &slice[seg_s..seg_e];
-            // Strip surrounding whitespace and optional matching JSON/array delimiters.
-            let mut inner_s = 0usize;
-            let mut inner_e = raw_seg.len();
-            while inner_s < inner_e {
-                let b = raw_seg.as_bytes()[inner_s];
-                if b.is_ascii_whitespace() || matches!(b, b'[' | b'(' | b'{' | b'"' | b'\'') {
-                    inner_s += 1;
-                } else {
-                    break;
-                }
-            }
-            while inner_e > inner_s {
-                let b = raw_seg.as_bytes()[inner_e - 1];
-                if b.is_ascii_whitespace() || matches!(b, b']' | b')' | b'}' | b'"' | b'\'' | b';')
-                {
-                    inner_e -= 1;
-                } else {
-                    break;
-                }
-            }
-            let cand = &raw_seg[inner_s..inner_e];
-            if is_bip39_word(cand) {
-                run.push(WordSpan {
-                    word: cand,
-                    start: line_start + seg_s + inner_s,
-                    end: line_start + seg_s + inner_e,
-                });
-            } else {
-                check_and_push_run(run, out);
-                run.clear();
-            }
-        };
-
-        for (rel_idx, ch) in slice.char_indices() {
-            if ch == ',' {
-                process_segment(seg_start, rel_idx, &mut comma_run);
-                seg_start = rel_idx + 1;
-            }
-        }
-        process_segment(seg_start, slice.len(), &mut comma_run);
-        check_and_push_run(&comma_run, out);
+        scan_char_delimited_line(slice, line_start, ',', out, checksum_budget);
     }
 
-    // 3. Hyphen-separated BIP-39 sequences (`abandon-ability-able-...-accident`).
+    // 3. Pipe-separated BIP-39 sequences (`abandon|ability|...|accident`).
+    if has_pipe {
+        scan_char_delimited_line(slice, line_start, '|', out, checksum_budget);
+    }
+
+    // 4. Hyphen-separated BIP-39 sequences (`abandon-ability-able-...-accident`).
     if has_hyphen {
         for tok in &raw_tokens {
             if !tok.word.as_bytes().contains(&b'-') || tok.word.len() < 47 {
@@ -514,7 +654,7 @@ fn scan_inline_numbered_and_delimited_line<'a>(
                             end: tok.start + seg_start + lead + cand.len(),
                         });
                     } else {
-                        check_and_push_run(&hyphen_run, out);
+                        check_and_push_run(&hyphen_run, out, checksum_budget);
                         hyphen_run.clear();
                     }
                     seg_start = rel_idx + 1;
@@ -531,9 +671,13 @@ fn scan_inline_numbered_and_delimited_line<'a>(
                     end: tok.start + seg_start + lead + tail.len(),
                 });
             }
-            check_and_push_run(&hyphen_run, out);
+            check_and_push_run(&hyphen_run, out, checksum_budget);
         }
     }
+}
+
+fn is_json_bracket_separator_line(trimmed: &str) -> bool {
+    trimmed.is_empty() || matches!(trimmed, "[" | "]" | "]," | "(" | ")" | "{" | "}")
 }
 
 fn extract_pure_bip39_line(
@@ -554,14 +698,24 @@ fn extract_pure_bip39_line(
 
     let mut push_tok = |s: usize, e: usize| -> bool {
         let raw_w = &slice[s..e];
-        let trimmed_w = raw_w.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+        let trimmed_w = raw_w.trim_matches(|c| {
+            matches!(
+                c,
+                '"' | '\'' | ',' | ';' | '[' | ']' | '(' | ')' | '{' | '}'
+            )
+        });
+        if trimmed_w.is_empty() {
+            // Tolerate standalone JSON/array brackets on the same line (e.g. `[ "abandon",`).
+            return true;
+        }
         if let Some((_num, attached, off)) = strip_inline_number_prefix(raw_w) {
             let cand = attached.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | '.'));
             if !cand.is_empty() && is_bip39_word(cand) {
+                let lead = attached.find(cand).unwrap_or(0);
                 inline_prefixed_only.push(WordSpan {
                     word: cand,
-                    start: line_start + s + off,
-                    end: line_start + s + off + cand.len(),
+                    start: line_start + s + off + lead,
+                    end: line_start + s + off + lead + cand.len(),
                 });
                 words.push(WordSpan {
                     word: raw_w,
@@ -662,9 +816,10 @@ pub(crate) fn scan_bip39_phrases(text: &str) -> Vec<(usize, usize)> {
     }
 
     let mut matches = Vec::new();
+    let mut checksum_budget = MAX_BIP39_CHECKSUM_PROBES;
 
-    // Pass 0: Line-level numbered (`1) word`, `1: word`, `1.word`) and comma-separated /
-    // JSON-array (`["abandon", ...]`) mnemonics before clause delimiters split them.
+    // Pass 0: Line-level numbered (`1) word`, `1: word`, `1.word`) and comma-/pipe-/hyphen-separated
+    // or JSON-array (`["abandon", ...]`) mnemonics before clause delimiters split them.
     let mut line_scan_start = 0usize;
     for (idx, ch) in text.char_indices() {
         if ch == '\n' {
@@ -672,12 +827,24 @@ pub(crate) fn scan_bip39_phrases(text: &str) -> Vec<(usize, usize)> {
             if line_end > line_scan_start && text.as_bytes()[line_end - 1] == b'\r' {
                 line_end -= 1;
             }
-            scan_inline_numbered_and_delimited_line(text, line_scan_start, line_end, &mut matches);
+            scan_inline_numbered_and_delimited_line(
+                text,
+                line_scan_start,
+                line_end,
+                &mut matches,
+                &mut checksum_budget,
+            );
             line_scan_start = idx + 1;
         }
     }
     if line_scan_start < text.len() {
-        scan_inline_numbered_and_delimited_line(text, line_scan_start, text.len(), &mut matches);
+        scan_inline_numbered_and_delimited_line(
+            text,
+            line_scan_start,
+            text.len(),
+            &mut matches,
+            &mut checksum_budget,
+        );
     }
 
     // Pass 1: Single-line clauses delimited by newlines or punctuation.
@@ -685,13 +852,19 @@ pub(crate) fn scan_bip39_phrases(text: &str) -> Vec<(usize, usize)> {
     for (idx, ch) in text.char_indices() {
         if ch == '\n' || ch == '\r' || is_clause_delimiter(ch) {
             if clause_start < idx {
-                scan_clause_runs(text, clause_start, idx, &mut matches);
+                scan_clause_runs(text, clause_start, idx, &mut matches, &mut checksum_budget);
             }
             clause_start = idx + ch.len_utf8();
         }
     }
     if clause_start < text.len() {
-        scan_clause_runs(text, clause_start, text.len(), &mut matches);
+        scan_clause_runs(
+            text,
+            clause_start,
+            text.len(),
+            &mut matches,
+            &mut checksum_budget,
+        );
     }
 
     // Pass 2 only applies to multi-line grids; single-line inputs are already handled by Pass 1.
@@ -699,22 +872,24 @@ pub(crate) fn scan_bip39_phrases(text: &str) -> Vec<(usize, usize)> {
         return matches;
     }
 
-    // Pass 2: Multi-line blocks of pure BIP-39 lines (e.g. 3x4 or 12x1 grids)
-    // that were not already captured as single-line 12/24-word mnemonics.
+    // Pass 2: Multi-line blocks of pure BIP-39 lines (e.g. 3x4, 12x1 grids, or pretty-printed
+    // JSON arrays `["abandon",\n"ability", ...]`) not already captured as single-line mnemonics.
     let mut block_words: Vec<WordSpan<'_>> = Vec::new();
     let mut line_start = 0usize;
-    let flush_block = |words: &mut Vec<WordSpan<'_>>, out: &mut Vec<(usize, usize)>| {
-        if words.len() >= 12 && validate_mnemonic_tokens(words) {
-            if let (Some(first), Some(last)) = (words.first(), words.last()) {
-                let (cs, ce) = (first.start, last.end);
-                let overlaps = out.iter().any(|&(s, e)| cs < e && s < ce);
-                if !overlaps {
-                    out.push((cs, ce));
+    let flush_block =
+        |words: &mut Vec<WordSpan<'_>>, out: &mut Vec<(usize, usize)>, budget: &mut usize| {
+            if words.len() >= 12 {
+                let mut block_hits = Vec::new();
+                check_and_push_run(words, &mut block_hits, budget);
+                for (cs, ce) in block_hits {
+                    let overlaps = out.iter().any(|&(s, e)| cs < e && s < ce);
+                    if !overlaps {
+                        out.push((cs, ce));
+                    }
                 }
             }
-        }
-        words.clear();
-    };
+            words.clear();
+        };
 
     for (idx, ch) in text.char_indices() {
         if ch == '\n' {
@@ -722,27 +897,29 @@ pub(crate) fn scan_bip39_phrases(text: &str) -> Vec<(usize, usize)> {
             if line_end > line_start && text.as_bytes()[line_end - 1] == b'\r' {
                 line_end -= 1;
             }
-            if text[line_start..line_end].trim().is_empty() {
-                // Allow blank separator lines inside multi-line BIP-39 recovery grids (e.g. 3x4 blocks).
+            if is_json_bracket_separator_line(text[line_start..line_end].trim()) {
+                // Allow blank separator lines or standalone `[` / `]` lines inside multi-line blocks.
             } else if let Some(line_words) = extract_pure_bip39_line(text, line_start, line_end) {
                 if !is_valid_mnemonic_length(line_words.len()) {
                     block_words.extend(line_words);
                 } else {
-                    flush_block(&mut block_words, &mut matches);
+                    flush_block(&mut block_words, &mut matches, &mut checksum_budget);
                 }
             } else {
-                flush_block(&mut block_words, &mut matches);
+                flush_block(&mut block_words, &mut matches, &mut checksum_budget);
             }
             line_start = idx + 1;
         }
     }
     if line_start <= text.len() {
-        if let Some(line_words) = extract_pure_bip39_line(text, line_start, text.len()) {
-            if !is_valid_mnemonic_length(line_words.len()) {
-                block_words.extend(line_words);
+        if !is_json_bracket_separator_line(text[line_start..].trim()) {
+            if let Some(line_words) = extract_pure_bip39_line(text, line_start, text.len()) {
+                if !is_valid_mnemonic_length(line_words.len()) {
+                    block_words.extend(line_words);
+                }
             }
         }
-        flush_block(&mut block_words, &mut matches);
+        flush_block(&mut block_words, &mut matches, &mut checksum_budget);
     }
 
     matches

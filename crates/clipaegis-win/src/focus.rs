@@ -7,8 +7,8 @@ use windows_sys::Win32::Foundation::{GetLastError, HWND};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_V,
+    VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_R, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, SetForegroundWindow,
@@ -18,6 +18,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::{write_clipboard_text, WinError};
 
 const FOCUS_SETTLE_DELAY_MS: u64 = 18;
+
+/// Outcome returned by [`restore_focus_and_autopaste`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoPasteOutcome {
+    /// Total elapsed wall-clock time.
+    pub elapsed: Duration,
+    /// `true` when focus was restored to a valid external target window and `Ctrl+V` was injected;
+    /// `false` when no valid external target window existed (text was safely copied to clipboard only).
+    pub pasted_to_target: bool,
+}
 
 /// RAII guard that ensures any `AttachThreadInput` attachment is detached immediately on drop.
 struct ThreadInputAttachGuard {
@@ -104,59 +114,94 @@ pub fn current_external_foreground_hwnd() -> Option<isize> {
     Some(hwnd as isize)
 }
 
-/// Writes `text_to_paste` to the clipboard (marked as self-write), restores foreground focus
-/// to `target_hwnd` if still valid, clears lingering modifier keys, and synthesizes `Ctrl+V`
-/// via `SendInput`, returning total elapsed latency.
+fn resolve_valid_external_hwnd(target_hwnd: Option<isize>) -> Option<HWND> {
+    let raw = target_hwnd.filter(|&h| h != 0)?;
+    let hwnd = raw as HWND;
+    // SAFETY: `IsWindow` validates `hwnd` before querying its owning process.
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    // SAFETY: `hwnd` is validated; `pid` is a valid mutable pointer.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    Some(hwnd)
+}
+
+/// Writes `text_to_paste` to the clipboard (marked as self-write & excluded from Windows
+/// Clipboard History / Cloud Sync), restores foreground focus to `target_hwnd` when it refers
+/// to a valid external window, releases lingering modifier/trigger keys (`Alt`/`Shift`/`Win`/`R`/`Ctrl`),
+/// and synthesizes `Ctrl+V` via `SendInput`.
+///
+/// If `target_hwnd` is `None`, destroyed, or owned by ClipAegis itself, skips `SendInput` cleanly
+/// (returning `pasted_to_target: false`) so text is copied to the clipboard without self-pasting.
 pub fn restore_focus_and_autopaste(
     target_hwnd: Option<isize>,
     text_to_paste: &str,
-) -> Result<Duration, WinError> {
+) -> Result<AutoPasteOutcome, WinError> {
     let started = Instant::now();
 
     // Stamp OS clipboard history / cloud-sync exclusion formats so decrypted vault clips
     // are never archived into Windows Clipboard History (`Win+V`) or Microsoft Cloud Clipboard.
     write_clipboard_text(text_to_paste, true, true)?;
 
-    if let Some(raw_hwnd) = target_hwnd.filter(|&h| h != 0) {
-        let hwnd = raw_hwnd as HWND;
-        // SAFETY: `IsWindow` validates `hwnd` before any focus operations.
-        if unsafe { IsWindow(hwnd) } != 0 {
-            // SAFETY: `hwnd` is a valid window handle.
-            if unsafe { IsIconic(hwnd) } != 0 {
-                unsafe {
-                    ShowWindow(hwnd, SW_RESTORE);
-                }
-            }
-            // SAFETY: Retrieving thread IDs for temporary `AttachThreadInput` focus assist.
-            let cur_tid = unsafe { GetCurrentThreadId() };
-            let fg_hwnd = unsafe { GetForegroundWindow() };
-            let fg_tid = if !fg_hwnd.is_null() {
-                unsafe { GetWindowThreadProcessId(fg_hwnd, ptr::null_mut()) }
-            } else {
-                0
-            };
-            let target_tid = unsafe { GetWindowThreadProcessId(hwnd, ptr::null_mut()) };
+    let Some(hwnd) = resolve_valid_external_hwnd(target_hwnd) else {
+        return Ok(AutoPasteOutcome {
+            elapsed: started.elapsed(),
+            pasted_to_target: false,
+        });
+    };
 
-            {
-                let _attach_fg = ThreadInputAttachGuard::attach(cur_tid, fg_tid);
-                let _attach_target = if target_tid != fg_tid {
-                    Some(ThreadInputAttachGuard::attach(cur_tid, target_tid))
-                } else {
-                    None
-                };
-                // SAFETY: `hwnd` was validated by `IsWindow`.
-                unsafe {
-                    SetForegroundWindow(hwnd);
-                }
-            }
+    // SAFETY: `hwnd` was validated as an active external window by `resolve_valid_external_hwnd`.
+    if unsafe { IsIconic(hwnd) } != 0 {
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+    // SAFETY: Retrieving thread IDs for temporary `AttachThreadInput` focus assist.
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let fg_tid = if !fg_hwnd.is_null() {
+        unsafe { GetWindowThreadProcessId(fg_hwnd, ptr::null_mut()) }
+    } else {
+        0
+    };
+    let target_tid = unsafe { GetWindowThreadProcessId(hwnd, ptr::null_mut()) };
 
-            thread::sleep(Duration::from_millis(FOCUS_SETTLE_DELAY_MS));
+    {
+        let _attach_fg = ThreadInputAttachGuard::attach(cur_tid, fg_tid);
+        let _attach_target = if target_tid != fg_tid {
+            Some(ThreadInputAttachGuard::attach(cur_tid, target_tid))
+        } else {
+            None
+        };
+        // SAFETY: `hwnd` was validated by `IsWindow`.
+        unsafe {
+            SetForegroundWindow(hwnd);
         }
     }
 
-    // Clear any lingering Alt/Shift/Win modifiers so the target receives a clean Ctrl+V.
+    thread::sleep(Duration::from_millis(FOCUS_SETTLE_DELAY_MS));
+
+    // Clear lingering Alt/Shift/Win/R/Ctrl keys (e.g. from `Ctrl+Shift+R` or `Alt+V`) so the
+    // external target receives a clean, unambiguous `Ctrl+V` keypress.
     let modifier_candidates = [
-        VK_MENU, VK_LMENU, VK_RMENU, VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
+        VK_R,
+        VK_MENU,
+        VK_LMENU,
+        VK_RMENU,
+        VK_SHIFT,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LWIN,
+        VK_RWIN,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_CONTROL,
     ];
     let depressed: Vec<VIRTUAL_KEY> = modifier_candidates
         .into_iter()
@@ -179,5 +224,8 @@ pub fn restore_focus_and_autopaste(
         )));
     }
 
-    Ok(started.elapsed())
+    Ok(AutoPasteOutcome {
+        elapsed: started.elapsed(),
+        pasted_to_target: true,
+    })
 }

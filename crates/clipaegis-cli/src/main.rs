@@ -582,23 +582,27 @@ fn cmd_wipe(data_dir: &Path, confirm: bool, as_json: bool) -> Result<(), String>
 
     // P2-5: Try opening normally for fast key rotation; if the vault cannot be opened
     // (e.g. moved across PCs/Windows accounts or corrupted DPAPI blob), fall back to `Vault::force_reset`.
-    let (mode, elapsed, remaining_entries) = match Vault::open(data_dir) {
+    let total_started = Instant::now();
+    let (mode, remaining_entries) = match Vault::open(data_dir) {
         Ok(mut vault) => {
-            let dur = vault
-                .panic_wipe()
-                .map_err(|e| format!("Panic wipe failed: {e}"))?;
-            ("rotate", dur, vault.entries().len())
+            if let Err(e) = vault.panic_wipe() {
+                let _ = clipaegis_win::clear_clipboard_now();
+                return Err(format!("Panic wipe failed: {e}"));
+            }
+            ("rotate", vault.entries().len())
         }
         Err(_open_err) => {
-            let started = Instant::now();
-            Vault::force_reset(data_dir)
-                .map_err(|e| format!("Vault force_reset recovery failed: {e}"))?;
-            ("force_reset", started.elapsed(), 0usize)
+            if let Err(e) = Vault::force_reset(data_dir) {
+                let _ = clipaegis_win::clear_clipboard_now();
+                return Err(format!("Vault force_reset recovery failed: {e}"));
+            }
+            ("force_reset", 0usize)
         }
     };
 
     clipaegis_win::clear_clipboard_now()
         .map_err(|e| format!("OS clipboard clear failed after vault wipe: {e}"))?;
+    let elapsed = total_started.elapsed();
 
     let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
     let under_10ms = elapsed_ms < 10.0;
@@ -617,8 +621,13 @@ fn cmd_wipe(data_dir: &Path, confirm: bool, as_json: bool) -> Result<(), String>
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
         );
     } else {
+        let target_note = if under_10ms {
+            " (<10 ms target)"
+        } else {
+            " (exceeded 10 ms target)"
+        };
         println!(
-            "PANIC WIPE COMPLETE ({mode}) in {elapsed_ms:.2} ms (<10 ms target): DPAPI master key & encrypted vault erased, OS clipboard cleared."
+            "PANIC WIPE COMPLETE ({mode}) in {elapsed_ms:.2} ms{target_note}: DPAPI master key & encrypted vault erased, OS clipboard & history cleared."
         );
     }
 
