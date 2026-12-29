@@ -314,24 +314,7 @@ fn format_entry_value(entry: &ClipEntry, raw: bool, score: Option<i64>) -> Value
 }
 
 fn single_line_preview(s: &str, max_chars: usize) -> String {
-    let collapsed: String = s
-        .chars()
-        .map(|c| {
-            if c == '\r' || c == '\n' || c == '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = collapsed.trim();
-    let total = trimmed.chars().count();
-    if total <= max_chars {
-        trimmed.to_string()
-    } else {
-        let head: String = trimmed.chars().take(max_chars).collect();
-        format!("{head}...")
-    }
+    clipaegis_guard::sanitize_single_line_display(s, max_chars)
 }
 
 fn print_human_entries(entries: &[(Value, Option<i64>)], raw: bool) {
@@ -346,7 +329,7 @@ fn print_human_entries(entries: &[(Value, Option<i64>)], raw: bool) {
         entries.len()
     );
     for (idx, (item, score)) in entries.iter().enumerate() {
-        let id = item.get("id").and_then(Value::as_str).unwrap_or("-");
+        let id = single_line_preview(item.get("id").and_then(Value::as_str).unwrap_or("-"), 48);
         let kind = item
             .get("kind")
             .and_then(Value::as_str)
@@ -354,10 +337,12 @@ fn print_human_entries(entries: &[(Value, Option<i64>)], raw: bool) {
             .to_ascii_uppercase();
         let pinned = item.get("pinned").and_then(Value::as_bool).unwrap_or(false);
         let pin_tag = if pinned { " [PIN]" } else { "" };
-        let src = item
-            .get("source_app")
-            .and_then(Value::as_str)
-            .unwrap_or("-");
+        let src = single_line_preview(
+            item.get("source_app")
+                .and_then(Value::as_str)
+                .unwrap_or("-"),
+            48,
+        );
         let text = item.get("text").and_then(Value::as_str).unwrap_or("");
         let preview = single_line_preview(text, 96);
         match score {

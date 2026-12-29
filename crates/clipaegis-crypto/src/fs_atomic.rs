@@ -1,15 +1,21 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(windows)]
 use std::mem::zeroed;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING,
@@ -58,6 +64,7 @@ impl Drop for TempCleanupGuard<'_> {
     }
 }
 
+#[cfg(windows)]
 fn encode_wide_nul(path: &Path) -> Result<Vec<u16>, VaultError> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.contains(&0) {
@@ -111,36 +118,47 @@ fn atomic_write_impl(target: &Path, bytes: &[u8], durable_sync: bool) -> Result<
         }
     }
 
-    let src_wide = encode_wide_nul(&tmp_path)?;
-    let dst_wide = encode_wide_nul(target)?;
-    let move_flags = if durable_sync {
-        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-    } else {
-        MOVEFILE_REPLACE_EXISTING
-    };
+    #[cfg(windows)]
+    {
+        let src_wide = encode_wide_nul(&tmp_path)?;
+        let dst_wide = encode_wide_nul(target)?;
+        let move_flags = if durable_sync {
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        } else {
+            MOVEFILE_REPLACE_EXISTING
+        };
 
-    let mut last_err = 0u32;
-    for attempt in 0..6u32 {
-        // SAFETY: Both `src_wide` and `dst_wide` are valid NUL-terminated UTF-16 buffers.
-        let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), move_flags) };
-        if ok != 0 {
-            cleanup.disarm();
-            return Ok(());
+        let mut last_err = 0u32;
+        for attempt in 0..6u32 {
+            // SAFETY: Both `src_wide` and `dst_wide` are valid NUL-terminated UTF-16 buffers.
+            let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), move_flags) };
+            if ok != 0 {
+                cleanup.disarm();
+                return Ok(());
+            }
+            // SAFETY: `GetLastError` reads thread-local Win32 error code.
+            last_err = unsafe { GetLastError() };
+            if (last_err == ERROR_ACCESS_DENIED_CODE || last_err == ERROR_SHARING_VIOLATION_CODE)
+                && attempt < 5
+            {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            break;
         }
-        // SAFETY: `GetLastError` reads thread-local Win32 error code.
-        last_err = unsafe { GetLastError() };
-        if (last_err == ERROR_ACCESS_DENIED_CODE || last_err == ERROR_SHARING_VIOLATION_CODE)
-            && attempt < 5
-        {
-            thread::sleep(Duration::from_millis(2));
-            continue;
-        }
-        break;
+
+        Err(VaultError::Io(format!(
+            "MoveFileExW atomic rename failed with Win32 error {last_err}"
+        )))
     }
 
-    Err(VaultError::Io(format!(
-        "MoveFileExW atomic rename failed with Win32 error {last_err}"
-    )))
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp_path, target)
+            .map_err(|e| VaultError::Io(format!("atomic rename failed: {e}")))?;
+        cleanup.disarm();
+        Ok(())
+    }
 }
 
 /// Overwrites an existing file on disk with zero bytes, durably `sync_data()`s small key files
@@ -165,6 +183,7 @@ fn is_retryable_win_io_error(err: &io::Error) -> bool {
         )
 }
 
+#[cfg(windows)]
 fn is_handle_reparse_point(file: &fs::File) -> bool {
     // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a POD C struct; `file.as_raw_handle()` is valid.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
@@ -173,16 +192,32 @@ fn is_handle_reparse_point(file: &fs::File) -> bool {
 }
 
 fn zero_overwrite_and_delete_impl(path: &Path, durable_sync: bool) -> Result<(), VaultError> {
+    #[cfg(not(windows))]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => return remove_if_exists(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(VaultError::Io(format!(
+                    "failed inspecting file for zero-overwrite: {e}"
+                )));
+            }
+            Ok(_) => {}
+        }
+    }
+
     let mut opened = None;
     let mut last_err = None;
     for attempt in 0..6u32 {
         // Open with `FILE_FLAG_OPEN_REPARSE_POINT` so if `path` is a symlink/reparse point
         // (even via TOCTOU race), Windows opens the reparse point itself instead of following it.
-        match OpenOptions::new()
-            .write(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        #[cfg(windows)]
         {
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        match opts.open(path) {
             Ok(file) => {
                 opened = Some(file);
                 break;
@@ -215,10 +250,13 @@ fn zero_overwrite_and_delete_impl(path: &Path, durable_sync: bool) -> Result<(),
         }
     };
 
-    // Zero-TOCTOU check on the opened handle: refuse to zero-overwrite any reparse point!
-    if is_handle_reparse_point(&file) {
-        drop(file);
-        return remove_if_exists(path);
+    #[cfg(windows)]
+    {
+        // Zero-TOCTOU check on the opened handle: refuse to zero-overwrite any reparse point!
+        if is_handle_reparse_point(&file) {
+            drop(file);
+            return remove_if_exists(path);
+        }
     }
 
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);

@@ -4,20 +4,25 @@ use clipaegis_guard::{
     normalize_for_search, sanitize_and_redact, scan_secrets, search_score, should_ignore_os_flags,
     FirewallDecision,
 };
+#[cfg(windows)]
+use clipaegis_mcp::process_mcp_stream_synced;
 use clipaegis_mcp::{
-    enforce_outbound_redaction, handle_jsonrpc_message, process_mcp_stream,
-    process_mcp_stream_synced, MAX_MCP_FRAME_BYTES,
+    enforce_outbound_redaction, handle_jsonrpc_message, process_mcp_stream, MAX_MCP_FRAME_BYTES,
 };
+#[cfg(windows)]
 use clipaegis_win::{
     clear_clipboard_if_seq_matches, clear_clipboard_now, probe_ocr_capabilities,
     read_current_clipboard, run_offline_ocr_rgba, write_clipboard_text, ClipboardSnapshot,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
+#[cfg(windows)]
 use std::env;
 use std::fs;
 use std::io::Cursor;
+#[cfg(windows)]
 use std::path::Path;
+#[cfg(windows)]
 use std::time::Duration;
 
 fn encode_tiny_png_2x2() -> Vec<u8> {
@@ -487,6 +492,7 @@ fn csprng_nonce_uniqueness_across_100_saves() {
     assert_eq!(seen_nonces.len(), 100);
 }
 
+#[cfg(windows)]
 #[test]
 fn dpapi_wrap_unwrap_and_sub_10ms_panic_wipe_cryptographic_erasure() {
     Vault::dpapi_self_test().expect("DPAPI self-test must pass");
@@ -966,6 +972,7 @@ fn multibyte_utf8_arabic_emoji_slicing_and_arabic_search_normalization() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn portable_isolation_zero_appdata_leakage_and_live_win32_clipboard_roundtrip() {
     // 1. Verify portable_data_dir() never targets %APPDATA% or %LOCALAPPDATA%
@@ -1080,6 +1087,7 @@ fn portable_isolation_zero_appdata_leakage_and_live_win32_clipboard_roundtrip() 
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn stale_key_save_refused_after_cross_process_wipe_and_instance_lock_enforced() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1156,6 +1164,7 @@ fn stale_key_save_refused_after_cross_process_wipe_and_instance_lock_enforced() 
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn force_reset_recovers_unreadable_vault_and_preserves_config() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1367,6 +1376,7 @@ fn adversarial_secret_firewall_bypasses_and_format_regressions() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn mcp_synced_post_wipe_zero_resurrection_and_framing_hardening() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2040,4 +2050,75 @@ fn audit_sf1_sf2_sf5_and_mcp_hardening_end_to_end() {
     let strict_val: Value =
         serde_json::from_str(std::str::from_utf8(&strict_out).expect("utf8").trim()).expect("json");
     assert_eq!(strict_val["error"]["code"], -32600);
+}
+
+#[test]
+fn adversarial_bidi_c1_control_display_sanitization_and_uri_masked_preview_hardening() {
+    // 1. C1 control codes (including 8-bit CSI U+009B), C0, NUL, BiDi overrides/isolates,
+    //    and ANSI CSI/OSC escape sequences are stripped cleanly by display & outbound sanitizers.
+    let spoofed = "safe\u{202E}gpj.exe\u{202C}\u{2066}rtl\u{2069}\u{061C}\0\u{0008}\u{009B}31m\x1b]0;title\x07ok";
+    let (multiline, truncated) = clipaegis_guard::sanitize_for_display(spoofed, 200);
+    assert!(!truncated);
+    for forbidden in [
+        '\u{202E}', '\u{202C}', '\u{2066}', '\u{2069}', '\u{061C}', '\0', '\u{0008}', '\u{009B}',
+        '\x1b',
+    ] {
+        assert!(
+            !multiline.contains(forbidden),
+            "sanitize_for_display leaked U+{:04X}: {multiline:?}",
+            forbidden as u32
+        );
+    }
+    assert!(multiline.contains("safe") && multiline.contains("ok"));
+
+    let one_line =
+        clipaegis_guard::sanitize_single_line_display("  line1\r\n\t\u{202E}line2\u{009B}  ", 40);
+    assert_eq!(one_line, "line1 line2");
+
+    // 2. C1 control smuggling inside a secret token must NOT bypass scan_secrets or enforce_outbound_redaction.
+    let c1_smuggled = [
+        "sk",
+        "-proj-\u{009B}",
+        "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ",
+    ]
+    .concat();
+    let hits = scan_secrets(&c1_smuggled);
+    assert!(
+        !hits.is_empty(),
+        "C1 control smuggling bypassed scan_secrets"
+    );
+    let scrubbed = enforce_outbound_redaction(&c1_smuggled);
+    assert!(!scrubbed.contains("A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"));
+    assert!(!scrubbed.contains('\u{009B}'));
+    assert!(scan_secrets(&scrubbed).is_empty());
+
+    // 3. BiDi / homoglyph smuggling inside a DB URI scheme must NEVER leak BiDi controls into masked_preview.
+    let bidi_uri = [
+        "p\u{202E}ostgres://admin:",
+        "Sup3rS3cr3t99!",
+        "@db.internal:5432/prod",
+    ]
+    .concat();
+    let uri_hits = scan_secrets(&bidi_uri);
+    assert!(!uri_hits.is_empty());
+    for hit in &uri_hits {
+        assert!(
+            !hit.masked_preview.contains('\u{202E}'),
+            "masked_preview leaked BiDi override: {:?}",
+            hit.masked_preview
+        );
+        assert!(scan_secrets(&hit.masked_preview).is_empty());
+    }
+
+    // 4. Giant 4 MiB input display truncation completes in bounded O(max_chars) without scanning tail.
+    let giant = format!("{}{}", "x".repeat(4 * 1024 * 1024), "\u{202E}tail");
+    let bounded_single = clipaegis_guard::sanitize_single_line_display(&giant, 64);
+    assert_eq!(bounded_single.len(), 67);
+    let (bounded_multi, was_trunc) = clipaegis_guard::sanitize_for_display(&giant, 128);
+    assert!(was_trunc);
+    assert_eq!(bounded_multi.len(), 128);
+
+    // 5. Giant search query (>128 chars) must not stall fuzzy subsequence scoring.
+    let giant_query = "ab".repeat(200);
+    assert_eq!(search_score(&giant_query, "unrelated short text"), None);
 }

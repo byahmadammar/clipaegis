@@ -277,44 +277,6 @@ pub fn draw_globe_icon(painter: &Painter, rect: Rect, color: Color32) {
     painter.line_segment([pos2(c.x, c.y - r), pos2(c.x, c.y + r)], stroke);
 }
 
-/// Vector code angle-brackets icon `< >`.
-pub fn draw_code_icon(painter: &Painter, rect: Rect, color: Color32) {
-    let w = rect.width();
-    let h = rect.height();
-    let x = rect.min.x;
-    let y = rect.min.y;
-    let stroke = Stroke::new((w * 0.10).max(1.3), color);
-
-    painter.line_segment(
-        [
-            pos2(x + w * 0.38, y + h * 0.26),
-            pos2(x + w * 0.16, y + h * 0.50),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(x + w * 0.16, y + h * 0.50),
-            pos2(x + w * 0.38, y + h * 0.74),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(x + w * 0.62, y + h * 0.26),
-            pos2(x + w * 0.84, y + h * 0.50),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(x + w * 0.84, y + h * 0.50),
-            pos2(x + w * 0.62, y + h * 0.74),
-        ],
-        stroke,
-    );
-}
-
 /// Vector link chain icon.
 pub fn draw_link_icon(painter: &Painter, rect: Rect, color: Color32) {
     let w = rect.width();
@@ -374,6 +336,101 @@ pub fn draw_trash_icon(painter: &Painter, rect: Rect, color: Color32) {
             pos2(x + w * 0.58, y + h * 0.42),
             pos2(x + w * 0.58, y + h * 0.74),
         ],
+        stroke,
+    );
+}
+
+/// Vector sun icon for Light theme toggle.
+pub fn draw_sun_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.22;
+    let inner = rect.width().min(rect.height()) * 0.34;
+    let outer = rect.width().min(rect.height()) * 0.46;
+    let stroke = Stroke::new((rect.width() * 0.095).max(1.2), color);
+
+    painter.circle_stroke(c, r, stroke);
+    for step in 0..8 {
+        let angle = (step as f32) * std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = angle.sin_cos();
+        painter.line_segment(
+            [
+                pos2(c.x + cos * inner, c.y + sin * inner),
+                pos2(c.x + cos * outer, c.y + sin * outer),
+            ],
+            stroke,
+        );
+    }
+}
+
+/// Vector crescent moon icon for Dark theme toggle.
+pub fn draw_moon_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.36;
+    let stroke = Stroke::new((rect.width() * 0.10).max(1.3), color);
+
+    let pts: [Pos2; 7] = [
+        pos2(c.x + r * 0.15, c.y - r * 0.92),
+        pos2(c.x - r * 0.55, c.y - r * 0.65),
+        pos2(c.x - r * 0.85, c.y),
+        pos2(c.x - r * 0.55, c.y + r * 0.68),
+        pos2(c.x + r * 0.18, c.y + r * 0.92),
+        pos2(c.x + r * 0.82, c.y + r * 0.50),
+        pos2(c.x + r * 0.22, c.y + r * 0.22),
+    ];
+    for pair in pts.windows(2) {
+        painter.line_segment([pair[0], pair[1]], stroke);
+    }
+    painter.line_segment([pts[6], pos2(c.x + r * 0.05, c.y - r * 0.35)], stroke);
+    painter.line_segment([pos2(c.x + r * 0.05, c.y - r * 0.35), pts[0]], stroke);
+}
+
+/// Vector shield-slash / exclusions icon.
+pub fn draw_exclusions_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.38;
+    let stroke = Stroke::new((rect.width() * 0.095).max(1.2), color);
+    painter.circle_stroke(c, r, stroke);
+    let d = r * 0.68;
+    painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)], stroke);
+}
+
+/// Vector crisp close (`×`) icon.
+pub fn draw_close_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let w = rect.width();
+    let h = rect.height();
+    let x = rect.min.x;
+    let y = rect.min.y;
+    let stroke = Stroke::new((w * 0.11).max(1.3), color);
+    let pad = 0.24;
+    painter.line_segment(
+        [
+            pos2(x + w * pad, y + h * pad),
+            pos2(x + w * (1.0 - pad), y + h * (1.0 - pad)),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(x + w * (1.0 - pad), y + h * pad),
+            pos2(x + w * pad, y + h * (1.0 - pad)),
+        ],
+        stroke,
+    );
+}
+
+/// Vector info icon (`i` inside circle) for Security Posture details drawer.
+pub fn draw_info_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.39;
+    let stroke = Stroke::new((rect.width() * 0.095).max(1.2), color);
+    painter.circle_stroke(c, r, stroke);
+    painter.circle_filled(
+        pos2(c.x, c.y - r * 0.36),
+        (rect.width() * 0.065).max(1.1),
+        color,
+    );
+    painter.line_segment(
+        [pos2(c.x, c.y - r * 0.05), pos2(c.x, c.y + r * 0.48)],
         stroke,
     );
 }

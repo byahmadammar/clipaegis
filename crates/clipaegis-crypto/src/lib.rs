@@ -144,6 +144,7 @@ pub struct VaultConfig {
     pub auto_clear_secrets_secs: u64,
     pub incognito_paused: bool,
     pub language_ar: bool,
+    pub dark_mode: bool,
     pub blocked_secrets_count: u64,
 }
 
@@ -154,6 +155,7 @@ impl Default for VaultConfig {
             auto_clear_secrets_secs: 30,
             incognito_paused: false,
             language_ar: false,
+            dark_mode: false,
             blocked_secrets_count: 0,
         }
     }
@@ -1349,17 +1351,24 @@ fn merge_tags(existing: &mut Vec<String>, incoming: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    #[cfg(windows)]
     use std::ffi::OsStr;
-    use std::fs::{self, OpenOptions};
+    use std::fs;
+    #[cfg(windows)]
+    use std::fs::OpenOptions;
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
+    #[cfg(windows)]
     use std::path::Path;
+    #[cfg(windows)]
     use std::time::Duration;
 
     use tempfile::tempdir;
 
+    #[cfg(windows)]
+    use super::resolve_portable_data_dir_with;
     use super::{
-        resolve_portable_data_dir_with, ClipKind, Vault, VaultConfig, VaultError, VAULT_HEADER_LEN,
-        VAULT_NONCE_LEN, VAULT_TAG_LEN,
+        ClipKind, Vault, VaultConfig, VaultError, VAULT_HEADER_LEN, VAULT_NONCE_LEN, VAULT_TAG_LEN,
     };
 
     #[test]
@@ -1378,10 +1387,35 @@ mod tests {
 
     #[test]
     fn test_dpapi_and_aead_self_tests() {
+        #[cfg(windows)]
         Vault::dpapi_self_test().expect("DPAPI self-test should succeed");
         Vault::aead_self_test().expect("AEAD self-test should succeed");
     }
 
+    #[test]
+    fn test_vault_config_dark_mode_defaults_light_and_persists_cleanly() {
+        // Legacy config.json without `dark_mode` must deserialize cleanly to light mode (`false`).
+        let legacy: VaultConfig =
+            serde_json::from_str(r#"{"max_unpinned_items":250,"language_ar":true}"#)
+                .expect("deserialize legacy VaultConfig");
+        assert!(!legacy.dark_mode);
+        assert!(legacy.language_ar);
+        assert_eq!(legacy.max_unpinned_items, 250);
+
+        let dir = tempdir().expect("tempdir");
+        let key = [0x4Du8; 32];
+        {
+            let mut vault = Vault::open_with_raw_key(dir.path(), key).expect("open vault");
+            assert!(!vault.config().dark_mode);
+            let mut cfg = vault.config().clone();
+            cfg.dark_mode = true;
+            vault.update_config(cfg).expect("persist dark_mode");
+        }
+        let reopened = Vault::open_with_raw_key(dir.path(), key).expect("reopen vault");
+        assert!(reopened.config().dark_mode);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn test_dpapi_roundtrip_persistence_and_image_ocr() {
         let dir = tempdir().expect("tempdir");
@@ -1671,6 +1705,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_panic_wipe_under_10ms_and_cryptographic_erasure() {
         let dir = tempdir().expect("tempdir");
@@ -1729,6 +1764,7 @@ mod tests {
         ));
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_portable_data_dir_resolution() {
         let custom = resolve_portable_data_dir_with(
@@ -1773,6 +1809,7 @@ mod tests {
         assert!(!dir.path().join("vault.aegis").exists());
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_p1_4a_stale_key_save_refused_after_concurrent_wipe() {
         let dir = tempdir().expect("tempdir");
@@ -1813,6 +1850,7 @@ mod tests {
         assert!(!dir.path().join("vault.aegis").exists());
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_p2_4_open_regenerates_corrupt_key_only_when_vault_absent() {
         // Case 1: Empty `master.key.dpapi` and NO `vault.aegis` -> self-heals with fresh key.
@@ -1847,6 +1885,7 @@ mod tests {
         ));
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_p2_5_force_reset_recovers_unopenable_vault_keeping_config() {
         let dir = tempdir().expect("tempdir");
@@ -1890,6 +1929,7 @@ mod tests {
         assert_eq!(reopened.config().blocked_secrets_count, 9);
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_r2_4_transient_key_read_io_error_does_not_poison_or_zeroize() {
         let dir = tempdir().expect("tempdir");
@@ -1944,6 +1984,7 @@ mod tests {
         assert_eq!(vault.entries().len(), 2);
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_open_readonly_performs_zero_disk_writes_and_blocks_mutations() {
         let dir = tempdir().expect("tempdir");
@@ -2026,6 +2067,7 @@ mod tests {
         assert!(!target.exists());
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_save_rejects_oversized_replaced_dpapi_key_without_unbounded_read() {
         let dir = tempdir().expect("tempdir");
@@ -2053,6 +2095,7 @@ mod tests {
         assert!(vault.entries().is_empty());
     }
 
+    #[cfg(windows)]
     #[test]
     fn stage3_redteam_failed_save_does_not_corrupt_in_memory_entries_or_evict() {
         let dir = tempdir().expect("tempdir");
@@ -2104,6 +2147,7 @@ mod tests {
         assert_eq!(vault.entries()[0].text, "precious original clip");
     }
 
+    #[cfg(windows)]
     #[test]
     fn stage3_redteam_open_readonly_fails_closed_on_locked_vault_file() {
         let dir = tempdir().expect("tempdir");
@@ -2138,6 +2182,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn stage3_redteam_atomic_write_cleans_tmp_and_uses_non_clobbering_temp_files() {
         let dir = tempdir().expect("tempdir");
@@ -2172,7 +2217,14 @@ mod tests {
         fs::write(&victim, b"DO_NOT_ZERO_ME").expect("write victim");
 
         let link_path = dir.path().join("master.key.dpapi");
-        if std::os::windows::fs::symlink_file(&victim, &link_path).is_ok() {
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&victim, &link_path).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&victim, &link_path).is_ok();
+        #[cfg(not(any(windows, unix)))]
+        let linked = false;
+
+        if linked {
             super::fs_atomic::secure_zero_overwrite_and_delete_durable(&link_path)
                 .expect("delete symlink safely");
             assert!(!link_path.exists(), "symlink itself must be removed");

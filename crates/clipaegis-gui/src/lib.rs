@@ -1,3 +1,5 @@
+#![cfg_attr(not(windows), allow(dead_code))]
+
 mod app;
 mod demo;
 mod exclusions;
@@ -6,14 +8,21 @@ mod icons;
 mod theme;
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(windows, test))]
 use clipaegis_crypto::Vault;
 
+#[cfg(all(test, not(windows)))]
+use crate::app::ClipAegisApp;
+#[cfg(windows)]
 use crate::app::{CaptureResultSlot, ClipAegisApp};
+#[cfg(windows)]
 use crate::demo::{populate_demo_vault, DemoCaptureController, DEMO_SCENES};
 
 /// Launches the live ClipAegis desktop vault GUI (or compact `Alt+V` HUD when `popup_mode = true`).
+#[cfg(windows)]
 pub fn run_gui(data_dir: PathBuf, popup_mode: bool) -> Result<(), String> {
     let _instance_lock = match clipaegis_win::try_acquire_instance_lock(&data_dir) {
         Ok(Some(lock)) => lock,
@@ -76,8 +85,15 @@ pub fn run_gui(data_dir: PathBuf, popup_mode: bool) -> Result<(), String> {
     })
 }
 
+/// Non-Windows stub for `run_gui` (ClipAegis desktop DX12 GUI targets Windows 11).
+#[cfg(not(windows))]
+pub fn run_gui(_data_dir: PathBuf, _popup_mode: bool) -> Result<(), String> {
+    Err("ClipAegis desktop DX12 GUI is only available on Windows".to_owned())
+}
+
 /// Captures 5 deterministic showcase screenshots (`01-vault-overview-en.png` .. `05-quick-popup-incognito.png`)
 /// inside an isolated temporary vault without registering global hotkeys or OS clipboard listeners.
+#[cfg(windows)]
 pub fn capture_demo_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| {
         format!(
@@ -134,6 +150,12 @@ pub fn capture_demo_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String> 
     Ok(guard.paths.clone())
 }
 
+/// Non-Windows stub for `capture_demo_screenshots`.
+#[cfg(not(windows))]
+pub fn capture_demo_screenshots(_out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    Err("ClipAegis DX12 demo screenshot capture is only available on Windows".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,19 +180,65 @@ mod tests {
     }
 
     #[test]
-    fn theme_visuals_harden_both_dark_and_light_modes() {
+    fn theme_visuals_support_both_light_and_dark_modes() {
         let ctx = egui::Context::default();
-        theme::configure_visuals(&ctx);
+        theme::configure_visuals(&ctx, false);
 
         let dark_style = ctx.style_of(egui::Theme::Dark);
         let light_style = ctx.style_of(egui::Theme::Light);
 
         assert!(dark_style.visuals.dark_mode);
-        assert!(light_style.visuals.dark_mode);
-        assert_eq!(dark_style.visuals.panel_fill, theme::BG_OBSIDIAN);
-        assert_eq!(light_style.visuals.panel_fill, theme::BG_OBSIDIAN);
-        assert_eq!(dark_style.visuals.window_fill, theme::SURFACE_SLATE);
-        assert_eq!(light_style.visuals.window_fill, theme::SURFACE_SLATE);
+        assert!(!light_style.visuals.dark_mode);
+        assert_eq!(
+            dark_style.visuals.panel_fill,
+            theme::ThemePalette::DARK.canvas
+        );
+        assert_eq!(
+            light_style.visuals.panel_fill,
+            theme::ThemePalette::LIGHT.canvas
+        );
+        assert_eq!(
+            dark_style.visuals.window_fill,
+            theme::ThemePalette::DARK.panel
+        );
+        assert_eq!(
+            light_style.visuals.window_fill,
+            theme::ThemePalette::LIGHT.panel
+        );
+
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        theme::set_theme_mode(&ctx, true);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        theme::set_theme_mode(&ctx, false);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+
+        // Verify WCAG 2.1 contrast ratios across both Light and Dark palettes
+        let rel_lum = |c: egui::Color32| -> f64 {
+            let lin = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let contrast = |a: egui::Color32, b: egui::Color32| -> f64 {
+            let (l1, l2) = (rel_lum(a), rel_lum(b));
+            (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        };
+
+        for p in [theme::ThemePalette::LIGHT, theme::ThemePalette::DARK] {
+            for bg in [p.canvas, p.panel] {
+                assert!(contrast(p.ink_primary, bg) >= 12.0, "ink_primary AAA");
+                assert!(contrast(p.ink_secondary, bg) >= 6.0, "ink_secondary AA+");
+                assert!(contrast(p.ink_muted, bg) >= 4.5, "ink_muted AA");
+                assert!(contrast(p.accent, bg) >= 4.5, "accent AA");
+                assert!(contrast(p.safe, bg) >= 4.5, "safe AA");
+                assert!(contrast(p.danger, bg) >= 4.5, "danger AA");
+            }
+        }
     }
 
     #[test]
@@ -181,7 +249,7 @@ mod tests {
         let rtl_job = i18n::bidi_layout_job(
             sample,
             egui::FontId::proportional(14.0),
-            theme::TEXT_PRIMARY,
+            theme::ThemePalette::LIGHT.ink_primary,
             400.0,
             true,
         );
@@ -197,7 +265,7 @@ mod tests {
         let ltr_job = i18n::bidi_layout_job(
             sample,
             egui::FontId::proportional(14.0),
-            theme::TEXT_PRIMARY,
+            theme::ThemePalette::LIGHT.ink_primary,
             400.0,
             false,
         );
@@ -212,7 +280,7 @@ mod tests {
 
         // Windows fonts directory resolver never returns an empty path.
         let fonts_dir = theme::windows_fonts_dir();
-        assert!(fonts_dir.ends_with("Fonts"));
+        assert!(fonts_dir.to_string_lossy().ends_with("Fonts"));
 
         // ExclusionList::ensure_builtins restores all built-ins while preserving custom apps.
         let mut list = exclusions::ExclusionList::default_list();
@@ -229,7 +297,7 @@ mod tests {
         let job = i18n::bidi_layout_job(
             sentence,
             egui::FontId::proportional(13.0),
-            theme::TEXT_PRIMARY,
+            theme::ThemePalette::LIGHT.ink_primary,
             420.0,
             true,
         );
@@ -605,5 +673,636 @@ mod tests {
         // Extreme i64::MIN / i64::MAX timestamps must never panic on subtraction overflow
         assert_eq!(app::safe_elapsed_secs(i64::MAX, i64::MIN), i64::MAX / 1000);
         assert_eq!(app::safe_elapsed_secs(i64::MIN, i64::MAX), i64::MIN / 1000);
+    }
+
+    #[test]
+    fn headless_ui_controls_themes_filters_exclusions_posture_and_rtl_render_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x5Au8; 32]).expect("open vault");
+        let ids = demo::populate_demo_vault(&mut vault).expect("populate demo vault");
+        let total = vault.entries().len();
+        assert!(total >= 5);
+
+        let ctx = egui::Context::default();
+        let mut gui =
+            ClipAegisApp::new_for_headless_test(&ctx, vault, Some(dir.path().to_path_buf()), false);
+
+        let run_one_frame = |app: &mut ClipAegisApp, raw_input: egui::RawInput| {
+            let mut input = raw_input;
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1360.0, 840.0),
+            ));
+            let mut out = ctx.run_ui(input, |ui| {
+                app.render_frame(ui);
+            });
+            out.textures_delta.clear();
+        };
+
+        // 1. Default Light theme + English Full Vault frame
+        assert!(!gui.is_dark_mode());
+        assert!(!gui.is_arabic());
+        assert_eq!(gui.test_filtered_len(), total);
+        run_one_frame(&mut gui, egui::RawInput::default());
+
+        // 2. Toggle Dark theme -> persists in VaultConfig & switches egui::Theme live
+        gui.set_dark_mode(&ctx, true);
+        assert!(gui.is_dark_mode());
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        run_one_frame(&mut gui, egui::RawInput::default());
+
+        // 3. Toggle Arabic RTL + search normalization
+        gui.set_arabic(true);
+        assert!(gui.is_arabic());
+        gui.test_set_search("اعدادات الامان");
+        run_one_frame(&mut gui, egui::RawInput::default());
+        assert!(gui.test_filtered_len() >= 2);
+
+        // Esc clears non-empty search first
+        let esc_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        run_one_frame(&mut gui, esc_input);
+        assert!(gui.test_search_query().is_empty());
+        assert_eq!(gui.test_filtered_len(), total);
+
+        // 4. Verify all 5 filter tabs (`All`, `Pinned`, `Code`, `Links`, `ImagesOcr`)
+        for (filter, min_expected) in [
+            (demo::ClipFilter::All, 5usize),
+            (demo::ClipFilter::Pinned, 2),
+            (demo::ClipFilter::Code, 2),
+            (demo::ClipFilter::Links, 1),
+            (demo::ClipFilter::ImagesOcr, 1),
+        ] {
+            gui.test_set_filter(filter);
+            assert!(
+                gui.test_filtered_len() >= min_expected,
+                "filter {filter:?} returned fewer than {min_expected} items"
+            );
+            run_one_frame(&mut gui, egui::RawInput::default());
+        }
+        gui.test_set_filter(demo::ClipFilter::All);
+
+        // 5. Security Posture Drawer opens, renders cleanly, and closes on Esc
+        gui.test_set_posture_drawer(true);
+        assert!(gui.test_posture_drawer_open());
+        run_one_frame(&mut gui, egui::RawInput::default());
+        let esc_drawer = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        run_one_frame(&mut gui, esc_drawer);
+        assert!(!gui.test_posture_drawer_open());
+
+        // 6. Exclusions Manager modal: add custom app, protect built-ins, remove custom, reset
+        let base_exclusions = gui.test_exclusions().len();
+        gui.test_set_exclusions_modal(true);
+        run_one_frame(&mut gui, egui::RawInput::default());
+        gui.test_set_exclusion_input("  SignalDesktop  ");
+        gui.test_try_add_exclusion();
+        assert_eq!(gui.test_exclusions().len(), base_exclusions + 1);
+        assert!(gui.test_exclusions().matches_process("signaldesktop.exe"));
+        // Built-in password manager cannot be removed via GUI handler
+        gui.test_remove_exclusion("bitwarden.exe");
+        assert!(gui.test_exclusions().matches_process("bitwarden.exe"));
+        // Custom app removes cleanly
+        gui.test_remove_exclusion("signaldesktop.exe");
+        assert_eq!(gui.test_exclusions().len(), base_exclusions);
+        gui.test_reset_exclusions();
+        assert_eq!(gui.test_exclusions().len(), base_exclusions);
+        gui.test_set_exclusions_modal(false);
+
+        // 7. Incognito toggle via Ctrl+I shortcut
+        assert!(!gui.test_vault().is_incognito());
+        let ctrl_i = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::I,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        run_one_frame(&mut gui, ctrl_i);
+        assert!(gui.test_vault().is_incognito());
+
+        // 8. Pin toggle and Delete actions mutate vault cleanly
+        let prompt_entry = gui
+            .test_vault()
+            .get_by_id(&ids.prompt_id)
+            .expect("prompt entry")
+            .clone();
+        assert!(!prompt_entry.pinned);
+        gui.execute_clip_action(&prompt_entry, app::ClipAction::TogglePin);
+        assert!(
+            gui.test_vault()
+                .get_by_id(&ids.prompt_id)
+                .expect("prompt pinned")
+                .pinned
+        );
+        gui.execute_clip_action(&prompt_entry, app::ClipAction::Delete);
+        assert!(gui.test_vault().get_by_id(&ids.prompt_id).is_none());
+
+        // 9. Panic wipe clears all entries AND zeroizes UI buffers (search, exclusion input, alert)
+        gui.test_set_search("sensitive-search-term");
+        gui.test_set_exclusion_input("draft-app.exe");
+        gui.raise_secret_alert(
+            "OPENAI_PROJECT_KEY".to_owned(),
+            "sk-proj-***".to_owned(),
+            "WindowsTerminal.exe".to_owned(),
+            77,
+            false,
+        );
+        assert!(gui.test_secret_alert_banner().is_some());
+        gui.execute_panic_wipe();
+        assert!(gui.test_vault().entries().is_empty());
+        assert!(gui.test_search_query().is_empty());
+        assert!(gui.test_exclusion_input().is_empty());
+        assert!(gui.test_selected_id().is_none());
+        assert!(gui.test_secret_alert_banner().is_none());
+        assert!(!gui.test_exclusions_modal_open());
+        assert!(!gui.test_posture_drawer_open());
+    }
+
+    #[test]
+    fn headless_popup_hud_renders_cleanly_in_light_and_dark_with_secret_banner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open_with_raw_key(dir.path(), [0x7Bu8; 32]).expect("open vault");
+        demo::populate_demo_vault(&mut vault).expect("populate demo vault");
+
+        let ctx = egui::Context::default();
+        let mut hud = ClipAegisApp::new_for_headless_test(&ctx, vault, None, true);
+        hud.set_incognito_mode(true);
+        hud.raise_secret_alert(
+            "OpenAI Key".to_owned(),
+            "sk-proj-***".to_owned(),
+            "WindowsTerminal.exe".to_owned(),
+            1,
+            false,
+        );
+
+        for dark in [false, true] {
+            hud.set_dark_mode(&ctx, dark);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(920.0, 680.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                hud.render_frame(ui);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn security_bidi_control_sanitization_secret_masking_and_giant_input_bounds() {
+        // 1. BiDi Trojan-Source overrides, NUL, C0/C1 controls, and ANSI CSI/OSC stripped from UI
+        let attack = "hello\u{202E}gpj.exe\u{202C}\u{2066}spoof\u{2069}\0\u{0007}\u{009B}31m\x1b[31mred\x1b[0m 👨‍👩‍👧‍👦";
+        let preview = app::safe_feed_preview(attack, 120);
+        assert!(!preview.contains('\u{202E}'));
+        assert!(!preview.contains('\u{202C}'));
+        assert!(!preview.contains('\u{2066}'));
+        assert!(!preview.contains('\u{2069}'));
+        assert!(!preview.contains('\0'));
+        assert!(!preview.contains('\u{0007}'));
+        assert!(!preview.contains('\u{009B}'));
+        assert!(!preview.contains('\x1b'));
+        assert!(preview.contains("👨‍👩‍👧‍👦"));
+
+        // bidi_layout_job strips Trojan-Source controls and passes debug_sanity_check()
+        let job = i18n::bidi_layout_job(
+            attack,
+            egui::FontId::proportional(13.0),
+            theme::ThemePalette::LIGHT.ink_primary,
+            320.0,
+            true,
+        );
+        assert!(!job.text.contains('\u{202E}'));
+        assert!(!job.text.contains('\0'));
+        assert!(!job.text.contains('\u{009B}'));
+        job.debug_sanity_check();
+
+        // 2. Poisoned secret in feed preview (even straddling max_chars) or unmasked alert banner is forcefully masked!
+        let fake_oai = ["sk", "-proj-", "A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"].concat();
+        let masked_preview = app::safe_feed_preview(&format!("token={fake_oai}"), 120);
+        assert!(!masked_preview.contains("A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"));
+        assert!(clipaegis_guard::scan_secrets(&masked_preview).is_empty());
+
+        let straddling = format!("{} {fake_oai}", "a".repeat(20));
+        let masked_straddle = app::safe_feed_preview(&straddling, 34);
+        assert!(!masked_straddle.contains("A9xK2mP"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = Vault::open_with_raw_key(dir.path(), [0x8Cu8; 32]).expect("open vault");
+        let ctx = egui::Context::default();
+        let mut gui = ClipAegisApp::new_for_headless_test(&ctx, vault, None, false);
+        gui.raise_secret_alert(
+            "OPENAI_PROJECT_KEY".to_owned(),
+            fake_oai.clone(),
+            "App\u{202E}exe\0".to_owned(),
+            9,
+            false,
+        );
+        let banner = gui.test_secret_alert_banner().expect("banner");
+        assert_eq!(banner.masked_preview, "[REDACTED]");
+        assert!(!banner.source_app.contains('\u{202E}'));
+        assert!(!banner.source_app.contains('\0'));
+        let dbg_str = format!("{banner:?}");
+        assert!(!dbg_str.contains("A9xK2mP7qR4tV8wZ1bN5cM3jH6gF0dS2L8pQ"));
+
+        // 3. Giant 2 MiB clip preview completes fast and stays strictly bounded
+        let giant = "A".repeat(2 * 1024 * 1024);
+        let bounded = app::safe_feed_preview(&giant, 160);
+        assert_eq!(bounded.len(), 163); // 160 'A's + "..."
+
+        // 4. Pinned JSON chip starting with `{` compacts cleanly instead of showing a lone `{`
+        let mut vault2 = Vault::open_with_raw_key(dir.path(), [0x8Cu8; 32]).expect("vault2");
+        let json_entry = vault2
+            .insert_text(
+                "{\n  \"mcpServers\": {\n    \"clipaegis\": {}\n  }\n}".to_owned(),
+                ClipKind::Code,
+                "WindowsTerminal.exe".to_owned(),
+                Vec::new(),
+                false,
+            )
+            .expect("insert")
+            .expect("entry");
+        let json_chip = app::pinned_chip_label(&json_entry, 24);
+        assert!(
+            json_chip.contains("mcpServers"),
+            "pinned JSON chip should compact leading lines instead of lone '{{': got {json_chip:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "visual proof renderer; run with CLIPAEGIS_VISUAL_PROOF_DIR=<dir> cargo test -p clipaegis-gui render_visual_proof_screenshots -- --ignored --nocapture"]
+    fn render_visual_proof_screenshots() {
+        use std::collections::HashMap;
+
+        struct SoftTex {
+            w: usize,
+            h: usize,
+            pixels: Vec<[u8; 4]>,
+        }
+
+        impl SoftTex {
+            fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+                if self.w == 0 || self.h == 0 {
+                    return [1.0, 1.0, 1.0, 1.0];
+                }
+                let fx =
+                    (u.clamp(0.0, 1.0) * (self.w as f32) - 0.5).clamp(0.0, (self.w - 1) as f32);
+                let fy =
+                    (v.clamp(0.0, 1.0) * (self.h as f32) - 0.5).clamp(0.0, (self.h - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(self.w - 1);
+                let y1 = (y0 + 1).min(self.h - 1);
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+
+                let p00 = self.pixels[y0 * self.w + x0];
+                let p10 = self.pixels[y0 * self.w + x1];
+                let p01 = self.pixels[y1 * self.w + x0];
+                let p11 = self.pixels[y1 * self.w + x1];
+
+                let mut out = [0.0f32; 4];
+                for c in 0..4 {
+                    let top = f32::from(p00[c]) * (1.0 - tx) + f32::from(p10[c]) * tx;
+                    let bot = f32::from(p01[c]) * (1.0 - tx) + f32::from(p11[c]) * tx;
+                    out[c] = (top * (1.0 - ty) + bot * ty) / 255.0;
+                }
+                out
+            }
+        }
+
+        fn apply_textures(
+            store: &mut HashMap<egui::TextureId, SoftTex>,
+            delta: &mut egui::TexturesDelta,
+        ) {
+            for (id, deltas) in &delta.set {
+                for img_delta in deltas {
+                    let egui::ImageData::Color(ci) = &img_delta.image;
+                    let [w, h] = ci.resolution();
+                    let src: Vec<[u8; 4]> = ci.pixels().iter().map(|c| c.to_array()).collect();
+                    if let Some([ox, oy]) = img_delta.pos {
+                        if let Some(existing) = store.get_mut(id) {
+                            for row in 0..h {
+                                let dy = oy + row;
+                                if dy >= existing.h {
+                                    break;
+                                }
+                                for col in 0..w {
+                                    let dx = ox + col;
+                                    if dx >= existing.w {
+                                        break;
+                                    }
+                                    existing.pixels[dy * existing.w + dx] = src[row * w + col];
+                                }
+                            }
+                        }
+                    } else {
+                        store.insert(*id, SoftTex { w, h, pixels: src });
+                    }
+                }
+            }
+            for id in &delta.free {
+                store.remove(id);
+            }
+            delta.clear();
+        }
+
+        fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+            (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn rasterize_scene(
+            out_path: &Path,
+            width: u32,
+            height: u32,
+            dark_mode: bool,
+            arabic: bool,
+            popup_mode: bool,
+            incognito: bool,
+            search: &str,
+            with_secret_banner: bool,
+            open_posture: bool,
+            open_exclusions: bool,
+        ) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut vault =
+                Vault::open_with_raw_key(dir.path(), [0x42u8; 32]).expect("open demo vault");
+            let _ids = demo::populate_demo_vault(&mut vault).expect("populate demo vault");
+
+            let ctx = egui::Context::default();
+            theme::configure_fonts(&ctx);
+            let mut app = ClipAegisApp::new_for_headless_test(&ctx, vault, None, popup_mode);
+            app.set_dark_mode(&ctx, dark_mode);
+            app.set_arabic(arabic);
+            app.set_incognito_mode(incognito);
+            app.test_set_search(search);
+            app.test_set_posture_drawer(open_posture);
+            app.test_set_exclusions_modal(open_exclusions);
+            if with_secret_banner {
+                app.raise_secret_alert(
+                    "OpenAI Key".to_owned(),
+                    "sk-proj-***".to_owned(),
+                    "WindowsTerminal.exe".to_owned(),
+                    1,
+                    false,
+                );
+            }
+
+            let mut textures: HashMap<egui::TextureId, SoftTex> = HashMap::new();
+            let mut final_shapes = Vec::new();
+            for frame_idx in 0..5 {
+                let input = egui::RawInput {
+                    time: Some(frame_idx as f64 * 0.25),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width as f32, height as f32),
+                    )),
+                    ..Default::default()
+                };
+                let mut full_out = ctx.run_ui(input, |ui| {
+                    app.render_frame(ui);
+                });
+                apply_textures(&mut textures, &mut full_out.textures_delta);
+                if frame_idx == 4 {
+                    final_shapes = full_out.shapes;
+                }
+            }
+
+            let primitives = ctx.tessellate(final_shapes, 1.0);
+            let bg = theme::palette(dark_mode).canvas.to_array();
+            let mut fb = vec![
+                [
+                    f32::from(bg[0]) / 255.0,
+                    f32::from(bg[1]) / 255.0,
+                    f32::from(bg[2]) / 255.0,
+                ];
+                (width * height) as usize
+            ];
+
+            for clipped in primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                    continue;
+                };
+                let Some(tex) = textures.get(&mesh.texture_id) else {
+                    continue;
+                };
+                let clip = clipped.clip_rect;
+                let cx0 = clip.min.x.floor().max(0.0) as i32;
+                let cy0 = clip.min.y.floor().max(0.0) as i32;
+                let cx1 = clip.max.x.ceil().min(width as f32) as i32;
+                let cy1 = clip.max.y.ceil().min(height as f32) as i32;
+                if cx0 >= cx1 || cy0 >= cy1 {
+                    continue;
+                }
+
+                for tri in mesh.indices.as_chunks::<3>().0 {
+                    let v0 = mesh.vertices[tri[0] as usize];
+                    let v1 = mesh.vertices[tri[1] as usize];
+                    let v2 = mesh.vertices[tri[2] as usize];
+
+                    let min_x = v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32;
+                    let max_x = v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32;
+                    let min_y = v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32;
+                    let max_y = v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32;
+
+                    let x0 = min_x.max(cx0);
+                    let x1 = max_x.min(cx1 - 1);
+                    let y0 = min_y.max(cy0);
+                    let y1 = max_y.min(cy1 - 1);
+                    if x0 > x1 || y0 > y1 {
+                        continue;
+                    }
+
+                    let area = edge(v0.pos.x, v0.pos.y, v1.pos.x, v1.pos.y, v2.pos.x, v2.pos.y);
+                    if area.abs() < 1e-5 {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+
+                    let c0 = v0.color.to_array();
+                    let c1 = v1.color.to_array();
+                    let c2 = v2.color.to_array();
+                    let vc0 = [
+                        f32::from(c0[0]) / 255.0,
+                        f32::from(c0[1]) / 255.0,
+                        f32::from(c0[2]) / 255.0,
+                        f32::from(c0[3]) / 255.0,
+                    ];
+                    let vc1 = [
+                        f32::from(c1[0]) / 255.0,
+                        f32::from(c1[1]) / 255.0,
+                        f32::from(c1[2]) / 255.0,
+                        f32::from(c1[3]) / 255.0,
+                    ];
+                    let vc2 = [
+                        f32::from(c2[0]) / 255.0,
+                        f32::from(c2[1]) / 255.0,
+                        f32::from(c2[2]) / 255.0,
+                        f32::from(c2[3]) / 255.0,
+                    ];
+
+                    for py in y0..=y1 {
+                        let sy = py as f32 + 0.5;
+                        for px in x0..=x1 {
+                            let sx = px as f32 + 0.5;
+                            let w0 =
+                                edge(v1.pos.x, v1.pos.y, v2.pos.x, v2.pos.y, sx, sy) * inv_area;
+                            let w1 =
+                                edge(v2.pos.x, v2.pos.y, v0.pos.x, v0.pos.y, sx, sy) * inv_area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                                continue;
+                            }
+
+                            let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+                            let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+                            let t = tex.sample(u, v);
+
+                            let vr = w0 * vc0[0] + w1 * vc1[0] + w2 * vc2[0];
+                            let vg = w0 * vc0[1] + w1 * vc1[1] + w2 * vc2[1];
+                            let vb = w0 * vc0[2] + w1 * vc1[2] + w2 * vc2[2];
+                            let va = w0 * vc0[3] + w1 * vc1[3] + w2 * vc2[3];
+
+                            let sr = vr * t[0];
+                            let sg = vg * t[1];
+                            let sb = vb * t[2];
+                            let sa = (va * t[3]).clamp(0.0, 1.0);
+
+                            let dst = &mut fb[(py as u32 * width + px as u32) as usize];
+                            let inv_a = 1.0 - sa;
+                            dst[0] = (sr + dst[0] * inv_a).clamp(0.0, 1.0);
+                            dst[1] = (sg + dst[1] * inv_a).clamp(0.0, 1.0);
+                            dst[2] = (sb + dst[2] * inv_a).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            }
+
+            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+            for px in fb {
+                rgba.push((px[0] * 255.0).round() as u8);
+                rgba.push((px[1] * 255.0).round() as u8);
+                rgba.push((px[2] * 255.0).round() as u8);
+                rgba.push(255);
+            }
+            let img = image::RgbaImage::from_raw(width, height, rgba).expect("rgba image");
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).expect("create screenshot dir");
+            }
+            img.save(out_path).expect("save visual proof png");
+        }
+
+        let out_dir = PathBuf::from(
+            std::env::var("CLIPAEGIS_VISUAL_PROOF_DIR")
+                .unwrap_or_else(|_| "/tmp/clipaegis-proof".to_owned()),
+        );
+        // 1. Direct before/after comparison: Quick-Paste HUD (Light default, incognito + secret alert)
+        rasterize_scene(
+            &out_dir.join("after.png"),
+            1360,
+            840,
+            false,
+            false,
+            true,
+            true,
+            "",
+            true,
+            false,
+            false,
+        );
+        // 2. Dark mode proof: Quick-Paste HUD (Neutral Graphite Dark)
+        rasterize_scene(
+            &out_dir.join("after-dark.png"),
+            1360,
+            840,
+            true,
+            false,
+            true,
+            true,
+            "",
+            true,
+            false,
+            false,
+        );
+        // 3. Arabic RTL Full Vault proof (Light theme + normalized Arabic search)
+        rasterize_scene(
+            &out_dir.join("after-rtl.png"),
+            1360,
+            840,
+            false,
+            true,
+            false,
+            false,
+            "اعدادات الامان",
+            true,
+            false,
+            false,
+        );
+        // 4. Additional inspection shots (Full Vault Light + Posture Drawer)
+        if let Ok(inspect_dir) = std::env::var("CLIPAEGIS_INSPECT_DIR") {
+            let idir = PathBuf::from(inspect_dir);
+            rasterize_scene(
+                &idir.join("full-light.png"),
+                1360,
+                840,
+                false,
+                false,
+                false,
+                false,
+                "",
+                true,
+                false,
+                false,
+            );
+            rasterize_scene(
+                &idir.join("full-dark-posture.png"),
+                1360,
+                840,
+                true,
+                false,
+                false,
+                false,
+                "",
+                false,
+                true,
+                false,
+            );
+            rasterize_scene(
+                &idir.join("exclusions-modal.png"),
+                1360,
+                840,
+                false,
+                false,
+                false,
+                false,
+                "",
+                false,
+                false,
+                true,
+            );
+        }
     }
 }

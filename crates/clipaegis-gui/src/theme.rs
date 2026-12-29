@@ -1,35 +1,104 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(windows)]
 use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+#[cfg(windows)]
+use egui::ViewportBuilder;
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, IconData, Margin, Stroke,
-    TextStyle, Theme, ThemePreference, ViewportBuilder, Visuals,
+    TextStyle, Theme, ThemePreference, Visuals,
 };
 
-// "Obsidian Aegis Vault" palette
-pub const BG_OBSIDIAN: Color32 = Color32::from_rgb(0x09, 0x0E, 0x17);
-pub const SURFACE_SLATE: Color32 = Color32::from_rgb(0x11, 0x19, 0x27);
-pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x17, 0x22, 0x35);
-pub const SURFACE_HOVER: Color32 = Color32::from_rgb(0x1D, 0x2B, 0x42);
-pub const SURFACE_SELECTED: Color32 = Color32::from_rgb(0x12, 0x2A, 0x3A);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x24, 0x32, 0x4A);
-pub const BORDER_ACTIVE: Color32 = Color32::from_rgb(0x06, 0xB6, 0xD4);
+/// Semantic color tokens for the "Aegis Native" Windows 11 Fluent / precision-engineering theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub dark_mode: bool,
+    pub canvas: Color32,
+    pub panel: Color32,
+    pub recessed: Color32,
+    pub elevated: Color32,
+    pub hover: Color32,
+    pub selected_tint: Color32,
+    pub hairline: Color32,
+    pub border_strong: Color32,
+    pub ink_primary: Color32,
+    pub ink_secondary: Color32,
+    pub ink_muted: Color32,
+    pub accent: Color32,
+    pub accent_soft: Color32,
+    pub accent_ink: Color32,
+    pub safe: Color32,
+    pub safe_soft: Color32,
+    pub warn: Color32,
+    pub warn_soft: Color32,
+    pub danger: Color32,
+    pub danger_soft: Color32,
+    pub backdrop: Color32,
+}
 
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x06, 0xB6, 0xD4);
-pub const ACCENT_CYAN_SOFT: Color32 = Color32::from_rgb(0x0E, 0x33, 0x44);
-pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(0x10, 0xB9, 0x81);
-pub const ACCENT_EMERALD_SOFT: Color32 = Color32::from_rgb(0x0B, 0x30, 0x28);
-pub const ACCENT_AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
-pub const ACCENT_AMBER_SOFT: Color32 = Color32::from_rgb(0x36, 0x26, 0x0B);
-pub const ACCENT_CRIMSON: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
-pub const ACCENT_CRIMSON_SOFT: Color32 = Color32::from_rgb(0x3A, 0x15, 0x1C);
-pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
-pub const ACCENT_VIOLET_SOFT: Color32 = Color32::from_rgb(0x23, 0x1B, 0x3D);
+impl ThemePalette {
+    /// Calm native Light theme (Windows 11 Fluent precision palette).
+    pub const LIGHT: Self = Self {
+        dark_mode: false,
+        canvas: Color32::from_rgb(0xF6, 0xF8, 0xFB),
+        panel: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        recessed: Color32::from_rgb(0xEE, 0xF2, 0xF7),
+        elevated: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+        hover: Color32::from_rgb(0xE8, 0xEE, 0xF6),
+        selected_tint: Color32::from_rgb(0xEB, 0xF3, 0xFB),
+        hairline: Color32::from_rgb(0xDC, 0xE3, 0xEC),
+        border_strong: Color32::from_rgb(0xBF, 0xCC, 0xDC),
+        ink_primary: Color32::from_rgb(0x0B, 0x12, 0x20),
+        ink_secondary: Color32::from_rgb(0x47, 0x55, 0x69),
+        ink_muted: Color32::from_rgb(0x5B, 0x6B, 0x7F),
+        accent: Color32::from_rgb(0x00, 0x67, 0xC0),
+        accent_soft: Color32::from_rgb(0xE6, 0xF0, 0xFA),
+        accent_ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        safe: Color32::from_rgb(0x10, 0x7C, 0x41),
+        safe_soft: Color32::from_rgb(0xEA, 0xF6, 0xEF),
+        warn: Color32::from_rgb(0x9A, 0x67, 0x00),
+        warn_soft: Color32::from_rgb(0xFE, 0xF6, 0xE4),
+        danger: Color32::from_rgb(0xC4, 0x2B, 0x1C),
+        danger_soft: Color32::from_rgb(0xFD, 0xEC, 0xEC),
+        backdrop: Color32::from_rgba_premultiplied(4, 7, 13, 110),
+    };
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF1, 0xF5, 0xF9);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x64, 0x74, 0x8B);
+    /// Neutral graphite Dark theme (precision desktop HUD palette).
+    pub const DARK: Self = Self {
+        dark_mode: true,
+        canvas: Color32::from_rgb(0x11, 0x13, 0x18),
+        panel: Color32::from_rgb(0x18, 0x1B, 0x22),
+        recessed: Color32::from_rgb(0x13, 0x16, 0x1C),
+        elevated: Color32::from_rgb(0x20, 0x24, 0x2E),
+        hover: Color32::from_rgb(0x26, 0x2B, 0x37),
+        selected_tint: Color32::from_rgb(0x1A, 0x23, 0x34),
+        hairline: Color32::from_rgb(0x2A, 0x30, 0x3C),
+        border_strong: Color32::from_rgb(0x3D, 0x46, 0x58),
+        ink_primary: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+        ink_secondary: Color32::from_rgb(0x94, 0xA3, 0xB8),
+        ink_muted: Color32::from_rgb(0x82, 0x92, 0xA8),
+        accent: Color32::from_rgb(0x3B, 0x82, 0xF6),
+        accent_soft: Color32::from_rgb(0x1B, 0x28, 0x40),
+        accent_ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        safe: Color32::from_rgb(0x34, 0xD3, 0x99),
+        safe_soft: Color32::from_rgb(0x12, 0x2B, 0x24),
+        warn: Color32::from_rgb(0xFB, 0xBF, 0x24),
+        warn_soft: Color32::from_rgb(0x2D, 0x24, 0x12),
+        danger: Color32::from_rgb(0xF8, 0x71, 0x71),
+        danger_soft: Color32::from_rgb(0x31, 0x18, 0x1C),
+        backdrop: Color32::from_rgba_premultiplied(4, 5, 9, 180),
+    };
+}
+
+/// Returns the active semantic [`ThemePalette`] for Light (`false`) or Dark (`true`) mode.
+pub const fn palette(dark_mode: bool) -> ThemePalette {
+    if dark_mode {
+        ThemePalette::DARK
+    } else {
+        ThemePalette::LIGHT
+    }
+}
 
 /// Resolves the active Windows Fonts directory via `%WINDIR%\Fonts` or `%SystemRoot%\Fonts`,
 /// falling back to `C:\Windows\Fonts` when environment variables are unset.
@@ -50,6 +119,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
     let fonts_dir = windows_fonts_dir();
 
     let segoe_path = fonts_dir.join("segoeui.ttf");
+    let mut loaded_prop = false;
     if let Ok(bytes) = std::fs::read(&segoe_path) {
         fonts
             .font_data
@@ -62,6 +132,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
         if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
             family.insert(0, "segoe_ui".to_owned());
         }
+        loaded_prop = true;
     }
 
     let consola_path = fonts_dir.join("consola.ttf");
@@ -74,76 +145,131 @@ pub fn configure_fonts(ctx: &egui::Context) {
         }
     }
 
+    // Best-effort Linux/POSIX system font fallback when running headless tests or previews off-Windows.
+    if !loaded_prop {
+        for (name, path) in [
+            (
+                "noto_arabic",
+                "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+            ),
+            (
+                "dejavu_sans",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ),
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+                if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+                    family.insert(0, name.to_owned());
+                }
+                if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+                    family.insert(0, name.to_owned());
+                }
+            }
+        }
+        if let Ok(bytes) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf") {
+            fonts.font_data.insert(
+                "dejavu_mono".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+                family.insert(0, "dejavu_mono".to_owned());
+            }
+        }
+    }
+
     ctx.set_fonts(fonts);
 }
 
-/// Applies the Obsidian Aegis Vault dark palette and refined typography scale.
-pub fn configure_visuals(ctx: &egui::Context) {
-    ctx.set_theme(ThemePreference::Dark);
+/// Constructs calibrated `egui::Visuals` for either Light or Dark Aegis Native mode.
+pub fn build_visuals(dark_mode: bool) -> Visuals {
+    let p = palette(dark_mode);
+    let mut visuals = if dark_mode {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
 
-    let mut visuals = Visuals::dark();
-    visuals.dark_mode = true;
-    visuals.panel_fill = BG_OBSIDIAN;
-    visuals.window_fill = SURFACE_SLATE;
-    visuals.extreme_bg_color = Color32::from_rgb(0x06, 0x0A, 0x12);
-    visuals.faint_bg_color = SURFACE_ELEVATED;
-    visuals.text_edit_bg_color = Some(Color32::from_rgb(0x0B, 0x12, 0x20));
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.weak_text_color = Some(TEXT_SECONDARY);
-    visuals.hyperlink_color = ACCENT_CYAN;
-    visuals.warn_fg_color = ACCENT_AMBER;
-    visuals.error_fg_color = ACCENT_CRIMSON;
-    visuals.window_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.menu_corner_radius = CornerRadius::same(8);
-    visuals.selection.bg_fill = ACCENT_CYAN_SOFT;
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT_CYAN);
+    visuals.dark_mode = dark_mode;
+    visuals.panel_fill = p.canvas;
+    visuals.window_fill = p.panel;
+    visuals.extreme_bg_color = p.recessed;
+    visuals.faint_bg_color = p.elevated;
+    visuals.text_edit_bg_color = Some(if dark_mode { p.recessed } else { p.panel });
+    visuals.override_text_color = Some(p.ink_primary);
+    visuals.weak_text_color = Some(p.ink_secondary);
+    visuals.hyperlink_color = p.accent;
+    visuals.warn_fg_color = p.warn;
+    visuals.error_fg_color = p.danger;
+    visuals.window_stroke = Stroke::new(1.0, p.hairline);
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.menu_corner_radius = CornerRadius::same(6);
+    visuals.selection.bg_fill = p.accent_soft;
+    visuals.selection.stroke = Stroke::new(1.0, p.accent);
 
-    visuals.widgets.noninteractive.bg_fill = SURFACE_SLATE;
-    visuals.widgets.noninteractive.weak_bg_fill = SURFACE_SLATE;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.bg_fill = p.panel;
+    visuals.widgets.noninteractive.weak_bg_fill = p.panel;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.hairline);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.ink_primary);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
-    visuals.widgets.inactive.bg_fill = SURFACE_ELEVATED;
-    visuals.widgets.inactive.weak_bg_fill = SURFACE_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.bg_fill = p.elevated;
+    visuals.widgets.inactive.weak_bg_fill = p.elevated;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.hairline);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.ink_primary);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
-    visuals.widgets.hovered.bg_fill = SURFACE_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.2, TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.bg_fill = p.hover;
+    visuals.widgets.hovered.weak_bg_fill = p.hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.ink_primary);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
 
-    visuals.widgets.active.bg_fill = ACCENT_CYAN_SOFT;
-    visuals.widgets.active.weak_bg_fill = ACCENT_CYAN_SOFT;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2, ACCENT_CYAN);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT_PRIMARY);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.bg_fill = p.accent_soft;
+    visuals.widgets.active.weak_bg_fill = p.accent_soft;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.2, p.ink_primary);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
-    ctx.set_visuals_of(Theme::Dark, visuals.clone());
-    ctx.set_visuals_of(Theme::Light, visuals);
-
-    ctx.style_mut_of(Theme::Dark, apply_obsidian_style);
-    ctx.style_mut_of(Theme::Light, apply_obsidian_style);
+    visuals
 }
 
-fn apply_obsidian_style(style: &mut egui::Style) {
+/// Configures BOTH true Light and true Dark themes on `ctx` and selects `dark_mode`.
+pub fn configure_visuals(ctx: &egui::Context, dark_mode: bool) {
+    ctx.set_visuals_of(Theme::Light, build_visuals(false));
+    ctx.set_visuals_of(Theme::Dark, build_visuals(true));
+
+    ctx.style_mut_of(Theme::Light, apply_native_typography);
+    ctx.style_mut_of(Theme::Dark, apply_native_typography);
+
+    set_theme_mode(ctx, dark_mode);
+}
+
+/// Switches the active `egui` theme immediately between Light and Dark without restarting.
+pub fn set_theme_mode(ctx: &egui::Context, dark_mode: bool) {
+    ctx.set_theme(if dark_mode {
+        ThemePreference::Dark
+    } else {
+        ThemePreference::Light
+    });
+}
+
+fn apply_native_typography(style: &mut egui::Style) {
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.window_margin = Margin::same(12);
     style.text_styles.insert(
         TextStyle::Heading,
-        FontId::new(19.0, FontFamily::Proportional),
+        FontId::new(17.5, FontFamily::Proportional),
     );
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+        .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
     style.text_styles.insert(
         TextStyle::Button,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(12.5, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Small,
@@ -151,12 +277,13 @@ fn apply_obsidian_style(style: &mut egui::Style) {
     );
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::new(12.5, FontFamily::Monospace),
+        FontId::new(12.0, FontFamily::Monospace),
     );
 }
 
 /// Builds `eframe::NativeOptions` with DX12 + WARP/software adapter fallback for Windows Sandbox
 /// and `persist_window = false` to guarantee zero `%APPDATA%` state writes.
+#[cfg(windows)]
 pub fn make_native_options(
     title: &str,
     width: f32,
@@ -166,7 +293,7 @@ pub fn make_native_options(
     let mut viewport = ViewportBuilder::default()
         .with_title(title)
         .with_inner_size([width, height])
-        .with_min_inner_size([620.0, 480.0])
+        .with_min_inner_size([640.0, 480.0])
         .with_icon(Arc::new(build_app_icon()));
 
     if always_on_top {
@@ -204,12 +331,13 @@ pub fn make_native_options(
     }
 }
 
+#[cfg(windows)]
 fn select_best_adapter(
     adapters: &[wgpu::Adapter],
     surface: Option<&wgpu::Surface<'_>>,
 ) -> Result<wgpu::Adapter, String> {
     if adapters.is_empty() {
-        return Err("No DX12 or WARP wgpu adapter available".to_owned());
+        return Err("No compatible wgpu adapter available".to_owned());
     }
 
     let score = |adapter: &wgpu::Adapter| -> u8 {
@@ -254,13 +382,13 @@ pub fn build_app_icon() -> IconData {
                 continue;
             }
 
-            // Rounded obsidian backdrop
-            let mut r = 0x09u8;
-            let mut g = 0x0Eu8;
-            let mut b = 0x17u8;
+            // Rounded precision graphite backdrop
+            let mut r = 0x11u8;
+            let mut g = 0x13u8;
+            let mut b = 0x18u8;
             let a = 0xFFu8;
 
-            // Shield silhouette
+            // Shield silhouette in Fluent cobalt blue
             let shield_w = if ny < 0.05 {
                 0.62
             } else {
@@ -270,17 +398,17 @@ pub fn build_app_icon() -> IconData {
             let in_inner = (-0.54..=0.62).contains(&ny) && nx.abs() <= (shield_w - 0.11).max(0.0);
 
             if in_shield {
-                r = 0x06;
-                g = 0xB6;
-                b = 0xD4;
+                r = 0x00;
+                g = 0x67;
+                b = 0xC0;
             }
             if in_inner {
-                r = 0x11;
-                g = 0x22;
-                b = 0x34;
+                r = 0x18;
+                g = 0x1B;
+                b = 0x22;
             }
 
-            // Emerald security chevron inside the shield
+            // Crisp emerald checkmark inside the shield
             let d1 = ((nx + 0.12) - (ny - 0.02)).abs();
             let d2 = ((nx - 0.06) + (ny - 0.16)).abs();
             let on_left_arm =
@@ -288,9 +416,9 @@ pub fn build_app_icon() -> IconData {
             let on_right_arm =
                 (-0.04..=0.28).contains(&nx) && (-0.22..=0.24).contains(&ny) && d2 < 0.095;
             if in_inner && (on_left_arm || on_right_arm) {
-                r = 0x10;
-                g = 0xB9;
-                b = 0x81;
+                r = 0x34;
+                g = 0xD3;
+                b = 0x99;
             }
 
             rgba[idx] = r;
