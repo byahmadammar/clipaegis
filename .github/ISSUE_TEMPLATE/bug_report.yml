@@ -15,7 +15,7 @@ body:
     attributes:
       label: ClipAegis Version & Install Method
       description: Include the version (`clipaegis --version`), install channel, and optional `clipaegis.exe` SHA-256.
-      placeholder: "v1.1.0 — Portable ZIP / Scoop / WinGet / built from source"
+      placeholder: "v1.2.0 — Portable ZIP / Scoop / WinGet / built from source"
     validations:
       required: true
 
@@ -34,7 +34,7 @@ body:
       label: Affected ClipAegis Surface
       description: Select the primary area where the bug occurs.
       options:
-        - "Desktop GUI (Obsidian Aegis Vault)"
+        - "Desktop GUI (Aegis Native Vault)"
         - "Quick-Paste HUD (Alt+V)"
         - "Secret Firewall / Smart Paste Sanitizer (Ctrl+Shift+R / Ctrl+R)"
         - "CLI (list / search / redact / wipe / doctor)"

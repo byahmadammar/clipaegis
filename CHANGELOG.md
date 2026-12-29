@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.2.0] - 2026-12-29
+
+### Added
+
+- **Aegis Native UI — Fluent Light & Neutral Graphite Dark Themes (`VaultConfig::dark_mode`):**
+  - Replaced dark-only styling with crisp Windows 11 **Fluent Light** (default) and **Neutral Graphite Dark** themes, toggled live from the top bar and persisted cleanly in portable `data/config.json` (`VaultConfig::dark_mode`, zero `%APPDATA%` writes).
+  - Streamlined top bar, unified inline "Secret Blocked!" alert strip, underline filter tabs, flat hairline list rows with leading selection indicator, compacted pinned-clip chips, toggleable Security Details drawer, bounded Exclusions modal, and improved Arabic (`العربية`) RTL layout and footer alignment.
+- **Hardened Release Automation (`.github/workflows/release.yml`):**
+  - Added SHA-pinned GitHub Actions release workflow triggered on `v*.*.*` tags and `workflow_dispatch`, compiling static-CRT (`+crt-static`) + `--remap-path-prefix` Windows x64 binaries, verifying `0` dynamic CRT dependencies (`vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll`), packaging the Scoop-compatible `ClipAegis-v<version>-win-x64-Portable.zip` with `.sha256` sidecar and `SHA256SUMS.txt`, and publishing to GitHub Releases.
+
+### Security
+
+- **BiDi / C1 Scheme-Smuggling & Pre-Truncation Secret-Leak Hardening:**
+  - Added centralized bounded display sanitizers (`clipaegis_guard::sanitize_for_display` and `sanitize_single_line_display`) stripping Trojan-Source BiDi overrides/isolates (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E..=U+200F`, `U+061C`), NUL, C0/C1 control codes (including 8-bit CSI `U+009B`), and ANSI CSI/OSC escape sequences across GUI, CLI, and MCP outputs while preserving Arabic shaping and emoji ZWJ sequences.
+  - Extended `is_stealth_smuggling_char` to cover C1 controls (`U+007F..=U+009F`), enforced strict RFC-3986 ASCII scheme validation in `build_masked_preview_for_rule` to prevent BiDi/homoglyph scheme smuggling into alert previews, fixed pre-truncation and boundary-straddling secret leaks, redacted `SecretShieldBanner::Debug`, and bounded search haystacks/queries against multi-MB DoS.
+- **Full UI Buffer Zeroization on Panic Wipe & `Drop`:**
+  - `execute_panic_wipe`, `ClipAegisApp::Drop`, `ToastNotice::Drop`, and `CachedInspectorDiff::Drop` explicitly zeroize all in-memory UI plaintext caches, search/filter/exclusion buffers, toast notices, inspector diffs, and GPU preview/texture caches alongside the `<10 ms` DPAPI key rotation and disk wipe.
+
+### Fixed
+
+- Fixed keyboard shortcut loss when modifiers release on the same frame, bounded Exclusions modal overflow on narrow viewports, and aligned Arabic RTL footer and inspector layout.
+
+---
+
 ## [1.1.0] - 2026-12-25
 
 ### Added
@@ -43,5 +67,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Mandatory-Redacted, Fail-Closed MCP Server (`clipaegis mcp`):** Dual-framing (`Content-Length` and newline-delimited) JSON-RPC 2.0 stdio server with a 16 MiB frame cap, redacted-only search scoring, and an unbypassable fail-closed outbound redaction gate.
 - **Obsidian Aegis Native GPU UI (`egui`/`wgpu`) in English & Arabic (`العربية`) RTL:** Custom vector iconography, native Arabic text shaping, bilingual fuzzy search, and `Alt+V` Quick-Paste HUD.
 
+[1.2.0]: https://github.com/byahmadammar/clipaegis/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/byahmadammar/clipaegis/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/byahmadammar/clipaegis/releases/tag/v1.0.0
