@@ -15,13 +15,24 @@ pub struct DemoClipIds {
     pub arabic_id: String,
 }
 
-/// Active Secret-Shield alert banner data shown in the header telemetry area.
-#[derive(Debug, Clone)]
+/// Active Secret-Shield alert banner data shown in the compact inline notification strip.
+#[derive(Clone)]
 pub struct SecretShieldBanner {
     pub rule_name: String,
     pub masked_preview: String,
     pub source_app: String,
     pub remaining_secs: u64,
+}
+
+impl std::fmt::Debug for SecretShieldBanner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretShieldBanner")
+            .field("rule_name", &self.rule_name)
+            .field("masked_preview", &"[MASKED]")
+            .field("source_app", &self.source_app)
+            .field("remaining_secs", &self.remaining_secs)
+            .finish()
+    }
 }
 
 impl Drop for SecretShieldBanner {
@@ -48,6 +59,7 @@ pub enum ClipFilter {
 pub struct DemoSceneSpec {
     pub filename: &'static str,
     pub arabic: bool,
+    pub dark_mode: bool,
     pub popup_mode: bool,
     pub incognito: bool,
     pub filter: ClipFilter,
@@ -67,6 +79,7 @@ pub const DEMO_SCENES: [DemoSceneSpec; 5] = [
     DemoSceneSpec {
         filename: "01-vault-overview-en.png",
         arabic: false,
+        dark_mode: false,
         popup_mode: false,
         incognito: false,
         filter: ClipFilter::All,
@@ -76,6 +89,7 @@ pub const DEMO_SCENES: [DemoSceneSpec; 5] = [
     DemoSceneSpec {
         filename: "02-secret-firewall-redactor.png",
         arabic: false,
+        dark_mode: false,
         popup_mode: false,
         incognito: false,
         filter: ClipFilter::All,
@@ -85,6 +99,7 @@ pub const DEMO_SCENES: [DemoSceneSpec; 5] = [
     DemoSceneSpec {
         filename: "03-offline-ocr-vault.png",
         arabic: false,
+        dark_mode: true,
         popup_mode: false,
         incognito: false,
         filter: ClipFilter::ImagesOcr,
@@ -94,6 +109,7 @@ pub const DEMO_SCENES: [DemoSceneSpec; 5] = [
     DemoSceneSpec {
         filename: "04-arabic-rtl-vault.png",
         arabic: true,
+        dark_mode: false,
         popup_mode: false,
         incognito: false,
         filter: ClipFilter::All,
@@ -103,6 +119,7 @@ pub const DEMO_SCENES: [DemoSceneSpec; 5] = [
     DemoSceneSpec {
         filename: "05-quick-popup-incognito.png",
         arabic: false,
+        dark_mode: false,
         popup_mode: true,
         incognito: true,
         filter: ClipFilter::All,
@@ -250,10 +267,12 @@ pub fn save_color_image_png(path: &Path, image: &ColorImage) -> Result<(), Strin
         return Err("Captured screenshot image has zero dimensions".to_owned());
     }
 
-    // Ensure full opacity so window compositor alpha never fades dark obsidian backgrounds.
-    let mut rgba = image.as_raw().to_vec();
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px[3] = 0xFF;
+    // Ensure full opacity so window compositor alpha never fades canvas backgrounds.
+    let pixels = image.pixels();
+    let mut rgba = Vec::with_capacity(pixels.len() * 4);
+    for px in pixels {
+        let [r, g, b, _] = px.to_array();
+        rgba.extend_from_slice(&[r, g, b, 0xFF]);
     }
 
     let file = std::fs::File::create(path)

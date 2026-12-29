@@ -103,7 +103,12 @@ pub(crate) fn classify_text_kind_impl(text: &str) -> &'static str {
 fn is_stripped_arabic_mark_or_invisible(ch: char) -> bool {
     matches!(
         ch,
-        '\u{0610}'..='\u{061A}' // Additional Arabic diacritics
+        '\u{0000}'..='\u{0008}' // NUL & C0 controls
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}' // DEL & C1 controls
+            | '\u{0610}'..='\u{061A}' // Additional Arabic diacritics
             | '\u{061C}' // Arabic Letter Mark (BiDi control)
             | '\u{0640}' // Tatweel `ـ`
             | '\u{064B}'..='\u{065F}' // Arabic tashkeel / harakat
@@ -212,7 +217,7 @@ fn normalize_path_separators(s: &str) -> String {
 
 fn fuzzy_subsequence_score(q_chars: &[char], c_chars: &[char]) -> Option<i64> {
     let qlen = q_chars.len();
-    if qlen < 2 || qlen > c_chars.len() {
+    if !(2..=128).contains(&qlen) || qlen > c_chars.len() {
         return None;
     }
 

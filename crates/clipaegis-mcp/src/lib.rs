@@ -1,9 +1,9 @@
 use clipaegis_crypto::{ClipEntry, ClipKind, Vault};
 use serde_json::{json, Map, Value};
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -35,10 +35,10 @@ const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 const ERR_INTERNAL_ERROR: i64 = -32603;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 const MAX_SYNC_HASH_BYTES: u64 = 128 * 1024 * 1024;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileDigestStamp {
     exists: bool,
@@ -46,7 +46,7 @@ struct FileDigestStamp {
     sha256: [u8; 32],
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 impl FileDigestStamp {
     fn probe(path: &Path) -> Result<Self, String> {
         match File::open(path) {
@@ -93,7 +93,7 @@ impl FileDigestStamp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VaultDiskStamp {
     vault: FileDigestStamp,
@@ -101,7 +101,7 @@ struct VaultDiskStamp {
     config: FileDigestStamp,
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 impl VaultDiskStamp {
     fn probe(data_dir: &Path) -> Result<Self, String> {
         Ok(Self {
@@ -112,7 +112,7 @@ impl VaultDiskStamp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 fn sync_vault_from_disk(
     data_dir: &Path,
     vault: &mut Vault,
@@ -209,7 +209,7 @@ fn parsed_reads_vault(val: &Value) -> bool {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 fn request_expects_response(raw_json: &str) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(raw_json.trim()) else {
         return true;
@@ -1949,6 +1949,7 @@ mod tests {
         assert!(card_parsed["id"].is_null());
     }
 
+    #[cfg(windows)]
     #[test]
     fn synced_mcp_stream_zeroizes_after_panic_wipe_and_fails_closed_on_tamper() {
         let dir = tempfile::tempdir().expect("tempdir");

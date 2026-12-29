@@ -1,16 +1,24 @@
 //! Native Windows clipboard listener, global hotkeys, offline WinRT OCR,
 //! and `<150 ms` focus-restore auto-paste primitives for ClipAegis.
 
+#[cfg(windows)]
 mod clipboard;
+#[cfg(windows)]
 mod focus;
+#[cfg(windows)]
 mod instance;
+#[cfg(windows)]
 mod listener;
+#[cfg(not(windows))]
+mod non_windows;
+#[cfg(windows)]
 mod ocr;
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
 pub use clipboard::{
     clear_clipboard_if_seq_matches, clear_clipboard_now, foreground_process_name,
     read_clipboard_text_for_paste, read_clipboard_text_for_paste_with_exclusions,
@@ -18,12 +26,28 @@ pub use clipboard::{
     read_current_clipboard_with_exclusions, schedule_secret_auto_clear, write_clipboard_text,
     ClipboardUpdateContext,
 };
+#[cfg(windows)]
 pub use focus::{current_external_foreground_hwnd, restore_focus_and_autopaste, AutoPasteOutcome};
+#[cfg(windows)]
 pub use instance::{show_error_dialog, try_acquire_instance_lock, InstanceLock};
+#[cfg(windows)]
 pub use listener::{
     start_listener_thread, start_listener_thread_with_wake, HotkeyRegistrationStatus,
     ListenerHandle,
 };
+#[cfg(not(windows))]
+pub use non_windows::{
+    clear_clipboard_if_seq_matches, clear_clipboard_now, current_external_foreground_hwnd,
+    foreground_process_name, probe_ocr_capabilities, read_clipboard_text_for_paste,
+    read_clipboard_text_for_paste_with_exclusions, read_current_clipboard,
+    read_current_clipboard_with_context_and_exclusions, read_current_clipboard_with_exclusions,
+    restore_focus_and_autopaste, run_offline_ocr_rgba, run_offline_ocr_rgba_on_current_thread,
+    schedule_secret_auto_clear, show_error_dialog, start_listener_thread,
+    start_listener_thread_with_wake, try_acquire_instance_lock, write_clipboard_text,
+    AutoPasteOutcome, ClipboardUpdateContext, HotkeyRegistrationStatus, InstanceLock,
+    ListenerHandle,
+};
+#[cfg(windows)]
 pub use ocr::{
     probe_ocr_capabilities, run_offline_ocr_rgba, run_offline_ocr_rgba_on_current_thread,
 };
@@ -118,7 +142,7 @@ pub struct OcrOutcome {
     pub fallback_note: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use windows_sys::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB};

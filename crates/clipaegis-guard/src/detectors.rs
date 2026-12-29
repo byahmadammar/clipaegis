@@ -1722,8 +1722,15 @@ fn scan_otp_6digit(text: &str) -> Vec<(usize, usize)> {
 pub(crate) fn build_masked_preview_for_rule(rule_id: &str, raw: &str) -> String {
     if rule_id == "DB_URI_CREDENTIALS" || rule_id == "URL_BASIC_AUTH_CREDENTIALS" {
         if let Some(idx) = raw.find("://") {
-            let scheme = &raw[..idx + 3];
-            return format!("{scheme}***");
+            let scheme = &raw[..idx];
+            if !scheme.is_empty()
+                && scheme.len() <= 16
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            {
+                return format!("{scheme}://***");
+            }
         }
         return "[REDACTED]".to_string();
     }
@@ -1817,7 +1824,7 @@ pub(crate) fn is_stealth_smuggling_char(ch: char) -> bool {
             | '\u{000B}'
             | '\u{000C}'
             | '\u{000E}'..='\u{001F}'
-            | '\u{007F}'
+            | '\u{007F}'..='\u{009F}'
             | '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'

@@ -46,7 +46,7 @@ fn is_url_homograph_zero_width(ch: char) -> bool {
             | '\u{000B}'
             | '\u{000C}'
             | '\u{000E}'..='\u{001F}'
-            | '\u{007F}'
+            | '\u{007F}'..='\u{009F}'
             | '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
@@ -68,7 +68,7 @@ fn is_trojan_bidi_or_invisible(ch: char) -> bool {
             | '\u{000B}'
             | '\u{000C}'
             | '\u{000E}'..='\u{001F}'
-            | '\u{007F}'
+            | '\u{007F}'..='\u{009F}'
             | '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
@@ -81,6 +81,181 @@ fn is_trojan_bidi_or_invisible(ch: char) -> bool {
             | '\u{E0000}'..='\u{E007F}'
             | '\u{E0100}'..='\u{E01EF}'
     )
+}
+
+/// Returns `true` for BiDi override/isolate/mark controls, NUL, C0/C1 control codes,
+/// DEL, and stealth format spoilers that can spoof rendered UI text or filenames,
+/// while preserving `\n`, `\t`, Arabic script, emoji ZWJ (`U+200D`), and ZWNJ (`U+200C`).
+pub(crate) fn is_unsafe_display_char(ch: char) -> bool {
+    is_trojan_bidi_or_invisible(ch)
+}
+
+fn ansi_escape_len_bounded(bytes: &[u8]) -> Option<usize> {
+    const MAX_OSC_BYTES: usize = 4096;
+    if bytes.len() < 2 || bytes[0] != 0x1B {
+        return None;
+    }
+    match bytes[1] {
+        b'[' => {
+            let mut j = 2usize;
+            while j < bytes.len() && (0x30..=0x3F).contains(&bytes[j]) {
+                j += 1;
+            }
+            while j < bytes.len() && (0x20..=0x2F).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && (0x40..=0x7E).contains(&bytes[j]) {
+                Some(j + 1)
+            } else {
+                None
+            }
+        }
+        b']' => {
+            let limit = bytes.len().min(MAX_OSC_BYTES);
+            let mut j = 2usize;
+            while j < limit {
+                if bytes[j] == 0x07 {
+                    return Some(j + 1);
+                }
+                if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                    return Some(j + 2);
+                }
+                if bytes[j] == 0x1B {
+                    return None;
+                }
+                j += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Sanitizes untrusted text for safe multiline GUI/CLI display in a single bounded pass:
+/// strips BiDi override/isolate controls (`U+202A..=U+202E`, `U+2066..=U+2069`,
+/// `U+200E..=U+200F`, `U+061C`), NUL, C0/C1 control codes, and ANSI CSI/OSC escape
+/// sequences, normalizes `\r\n`/`\r` to `\n`, and caps output at `max_chars` Unicode
+/// scalar values without scanning or allocating multi-megabyte tails.
+pub(crate) fn sanitize_for_display_impl(text: &str, max_chars: usize) -> (String, bool) {
+    if text.is_empty() || max_chars == 0 {
+        return (String::new(), !text.is_empty());
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(text.len().min(max_chars.saturating_mul(4)));
+    let mut emitted = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == 0x1B {
+            if let Some(esc_len) = ansi_escape_len_bounded(&bytes[i..]) {
+                i += esc_len;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        let ch_len = ch.len_utf8();
+
+        if ch == '\r' {
+            if emitted >= max_chars {
+                return (out, true);
+            }
+            out.push('\n');
+            emitted += 1;
+            i += 1;
+            if i < len && bytes[i] == b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if is_unsafe_display_char(ch) {
+            i += ch_len;
+            continue;
+        }
+
+        if emitted >= max_chars {
+            return (out, true);
+        }
+        out.push(ch);
+        emitted += 1;
+        i += ch_len;
+    }
+
+    (out, false)
+}
+
+/// Sanitizes untrusted text into a single-line display label or preview bounded strictly
+/// to `max_chars` characters (+ `"..."` if truncated) in a single O(max_chars) pass:
+/// strips BiDi controls, NUL, C0/C1 controls, and ANSI escapes, and collapses whitespace.
+pub(crate) fn sanitize_single_line_display_impl(text: &str, max_chars: usize) -> String {
+    if text.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(text.len().min(max_chars.saturating_mul(4) + 3));
+    let mut emitted = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == 0x1B {
+            if let Some(esc_len) = ansi_escape_len_bounded(&bytes[i..]) {
+                i += esc_len;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        let ch_len = ch.len_utf8();
+        i += ch_len;
+
+        if is_unsafe_display_char(ch) {
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            if emitted > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+
+        if pending_space {
+            if emitted >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            emitted += 1;
+            pending_space = false;
+        }
+
+        if emitted >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        emitted += 1;
+    }
+
+    if truncated {
+        out.push_str("...");
+    }
+    out
 }
 
 fn strip_ansi_escape_sequences(input: &str) -> std::borrow::Cow<'_, str> {

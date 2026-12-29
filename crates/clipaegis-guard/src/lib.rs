@@ -179,6 +179,23 @@ pub fn clean_tracking_urls(text: &str) -> String {
     sanitize::clean_tracking_urls_impl(text)
 }
 
+/// Sanitizes untrusted text for safe multiline UI/CLI display in a single bounded pass,
+/// stripping BiDi override/isolate controls (`U+202A..=U+202E`, `U+2066..=U+2069`,
+/// `U+200E..=U+200F`, `U+061C`), NUL, C0/C1 controls, and ANSI escape sequences while
+/// capping output at `max_chars` characters on valid UTF-8 boundaries.
+///
+/// Returns `(sanitized_text, was_truncated)`.
+pub fn sanitize_for_display(text: &str, max_chars: usize) -> (String, bool) {
+    sanitize::sanitize_for_display_impl(text, max_chars)
+}
+
+/// Sanitizes untrusted text into a single-line UI preview, source-app label, or badge
+/// bounded strictly to `max_chars` characters (`+ "..."` if truncated), stripping BiDi
+/// spoofing controls, NUL, C0/C1 control codes, and ANSI escape sequences.
+pub fn sanitize_single_line_display(text: &str, max_chars: usize) -> String {
+    sanitize::sanitize_single_line_display_impl(text, max_chars)
+}
+
 /// Classifies clipboard text into `"link"`, `"code"`, or `"text"`.
 pub fn classify_text_kind(text: &str) -> &'static str {
     search::classify_text_kind_impl(text)

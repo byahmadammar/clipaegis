@@ -12,20 +12,22 @@ use chrono::Utc;
 use clipaegis_crypto::{ClipEntry, ClipKind, Vault};
 use clipaegis_guard::{
     clean_tracking_urls, detector_catalog, inspect_clipboard_text, sanitize_and_redact,
-    scan_secrets, search_score, FirewallDecision,
+    sanitize_for_display, sanitize_single_line_display, scan_secrets, search_score,
+    FirewallDecision,
 };
+#[cfg(windows)]
+use clipaegis_win::start_listener_thread_with_wake;
 use clipaegis_win::{
     clear_clipboard_now, current_external_foreground_hwnd,
     read_clipboard_text_for_paste_with_exclusions,
     read_current_clipboard_with_context_and_exclusions, restore_focus_and_autopaste,
-    run_offline_ocr_rgba_on_current_thread, schedule_secret_auto_clear,
-    start_listener_thread_with_wake, write_clipboard_text, ClipboardSnapshot,
-    ClipboardUpdateContext, HotkeyAction, ListenerHandle, WinEvent,
+    run_offline_ocr_rgba_on_current_thread, schedule_secret_auto_clear, write_clipboard_text,
+    ClipboardSnapshot, ClipboardUpdateContext, HotkeyAction, ListenerHandle, WinEvent,
 };
 use egui::{
-    Align, Button, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Layout, Margin,
-    Modifiers, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
-    TextureOptions, Ui, Vec2, ViewportCommand,
+    Align, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modifiers,
+    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions,
+    Ui, Vec2, ViewportCommand,
 };
 use image::imageops::FilterType;
 use zeroize::{Zeroize, Zeroizing};
@@ -34,7 +36,7 @@ use crate::demo::{demo_secret_banner, ClipFilter, DemoCaptureController, SecretS
 use crate::exclusions::{is_builtin_excluded_process, ExclusionError, ExclusionList};
 use crate::i18n::{self, bidi_layout_job, contains_arabic};
 use crate::icons;
-use crate::theme::{self, *};
+use crate::theme::{self, ThemePalette};
 
 const PINNED_STRIP_MAX: usize = 6;
 /// Maximum GPU textures retained simultaneously in VRAM (LRU eviction).
@@ -43,6 +45,10 @@ const MAX_CACHED_TEXTURES: usize = 16;
 const MAX_PREVIEW_TEXTURE_DIM: u32 = 1024;
 /// Maximum characters formatted in an inspector text box to prevent multi-MB UI layout stalls.
 const INSPECTOR_MAX_DISPLAY_CHARS: usize = 16_384;
+/// Maximum bytes scanned per entry in the interactive GUI search haystack.
+const MAX_SEARCH_HAYSTACK_BYTES: usize = 65_536;
+/// Maximum length accepted in the interactive GUI search input box.
+const MAX_SEARCH_QUERY_CHARS: usize = 512;
 
 /// Shared output sink for `capture_demo_screenshots` so `eframe::run_native` can return saved paths.
 #[derive(Debug, Default)]
@@ -57,14 +63,39 @@ struct ActiveSecretAlert {
     expires_at: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastTone {
+    Accent,
+    Safe,
+    Warn,
+    Danger,
+}
+
+impl ToastTone {
+    fn color(self, p: ThemePalette) -> Color32 {
+        match self {
+            Self::Accent => p.accent,
+            Self::Safe => p.safe,
+            Self::Warn => p.warn,
+            Self::Danger => p.danger,
+        }
+    }
+}
+
 struct ToastNotice {
     message: String,
-    accent: Color32,
+    tone: ToastTone,
     expires_at: Instant,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ClipAction {
+impl Drop for ToastNotice {
+    fn drop(&mut self) {
+        self.message.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipAction {
     AutoPaste,
     PasteClean,
     PasteRedacted,
@@ -74,7 +105,7 @@ enum ClipAction {
 }
 
 /// Layered `Esc` key outcome resolved in priority order:
-/// modal -> non-empty search -> HUD hide / search blur -> no-op.
+/// modal/drawer -> non-empty search -> HUD hide / search blur -> no-op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EscapeAction {
     CloseModal,
@@ -108,15 +139,15 @@ impl Drop for CachedInspectorDiff {
 /// Result emitted asynchronously by the background clipboard/OCR worker thread.
 enum CaptureOutcome {
     ExcludedByFormat {
-        reason: String,
+        reason: Zeroizing<String>,
     },
     ExcludedApp {
-        app_name: String,
+        app_name: Zeroizing<String>,
     },
     BlockedSecret {
-        rule_name: String,
-        masked_preview: String,
-        source_app: String,
+        rule_name: Zeroizing<String>,
+        masked_preview: Zeroizing<String>,
+        source_app: Zeroizing<String>,
         seq_no: u32,
         auto_clear_clipboard: bool,
     },
@@ -304,9 +335,9 @@ fn process_clipboard_update_off_thread(
 
     match snapshot {
         ClipboardSnapshot::IgnoredSelfWrite | ClipboardSnapshot::EmptyOrUnsupported => None,
-        ClipboardSnapshot::ExcludedByFormat { reason } => {
-            Some(CaptureOutcome::ExcludedByFormat { reason })
-        }
+        ClipboardSnapshot::ExcludedByFormat { reason } => Some(CaptureOutcome::ExcludedByFormat {
+            reason: Zeroizing::new(reason),
+        }),
         ClipboardSnapshot::Text {
             mut text,
             source_app,
@@ -321,7 +352,7 @@ fn process_clipboard_update_off_thread(
             {
                 text.zeroize();
                 return Some(CaptureOutcome::ExcludedApp {
-                    app_name: source_app.unwrap_or_else(|| "Windows".to_owned()),
+                    app_name: Zeroizing::new(source_app.unwrap_or_else(|| "Windows".to_owned())),
                 });
             }
 
@@ -335,7 +366,9 @@ fn process_clipboard_update_off_thread(
             ) {
                 FirewallDecision::BlockExcludedSource { reason } => {
                     text.zeroize();
-                    Some(CaptureOutcome::ExcludedByFormat { reason })
+                    Some(CaptureOutcome::ExcludedByFormat {
+                        reason: Zeroizing::new(reason),
+                    })
                 }
                 FirewallDecision::BlockSecret {
                     matches,
@@ -347,9 +380,9 @@ fn process_clipboard_update_off_thread(
                         |m| (m.rule_id.clone(), m.masked_preview.clone()),
                     );
                     Some(CaptureOutcome::BlockedSecret {
-                        rule_name,
-                        masked_preview,
-                        source_app: source,
+                        rule_name: Zeroizing::new(rule_name),
+                        masked_preview: Zeroizing::new(masked_preview),
+                        source_app: Zeroizing::new(source),
                         seq_no,
                         auto_clear_clipboard,
                     })
@@ -378,7 +411,7 @@ fn process_clipboard_update_off_thread(
                 rgba.zeroize();
                 png_bytes.zeroize();
                 return Some(CaptureOutcome::ExcludedApp {
-                    app_name: source_app.unwrap_or_else(|| "Windows".to_owned()),
+                    app_name: Zeroizing::new(source_app.unwrap_or_else(|| "Windows".to_owned())),
                 });
             }
 
@@ -392,9 +425,9 @@ fn process_clipboard_update_off_thread(
                 png_bytes.zeroize();
                 let first = &secret_hits[0];
                 return Some(CaptureOutcome::BlockedSecret {
-                    rule_name: format!("OCR {}", first.rule_id),
-                    masked_preview: first.masked_preview.clone(),
-                    source_app: source,
+                    rule_name: Zeroizing::new(format!("OCR {}", first.rule_id)),
+                    masked_preview: Zeroizing::new(first.masked_preview.clone()),
+                    source_app: Zeroizing::new(source),
                     seq_no,
                     auto_clear_clipboard: true,
                 });
@@ -423,9 +456,11 @@ pub struct ClipAegisApp {
     data_dir: Option<PathBuf>,
     exclusions: ExclusionList,
     exclusions_modal_open: bool,
+    posture_drawer_open: bool,
     exclusion_input: String,
     exclusion_error: Option<ExclusionError>,
     popup_mode: bool,
+    hud_visible: bool,
     filter: ClipFilter,
     search_query: String,
     filtered_cache: Vec<usize>,
@@ -456,27 +491,45 @@ pub struct ClipAegisApp {
 
 impl Drop for ClipAegisApp {
     fn drop(&mut self) {
-        self.search_query.zeroize();
-        self.filtered_cache_query.zeroize();
-        self.exclusion_input.zeroize();
-        self.inspector_cache = None;
-        self.scrubbable_cache.clear();
-        self.textures.clear();
-        self.texture_lru.clear();
-        self.failed_textures.clear();
-        self.filtered_cache.clear();
+        self.clear_sensitive_ui_buffers();
     }
 }
 
 impl ClipAegisApp {
+    fn clear_sensitive_ui_buffers(&mut self) {
+        self.search_query.zeroize();
+        self.search_query.clear();
+        self.filtered_cache_query.zeroize();
+        self.filtered_cache_query.clear();
+        self.exclusion_input.zeroize();
+        self.exclusion_input.clear();
+        if let Some(id) = self.selected_id.as_mut() {
+            id.zeroize();
+        }
+        self.selected_id = None;
+        self.inspector_cache = None;
+        for (mut k, (mut h, _)) in self.scrubbable_cache.drain() {
+            k.zeroize();
+            h.zeroize();
+        }
+        self.textures.clear();
+        self.texture_lru.clear();
+        self.failed_textures.clear();
+        self.filtered_cache.clear();
+        self.secret_alert = None;
+        self.toast = None;
+    }
+
+    #[cfg(windows)]
     pub fn new_live(
         cc: &eframe::CreationContext<'_>,
         vault: Vault,
         data_dir: PathBuf,
         popup_mode: bool,
     ) -> Self {
+        let dark_mode = vault.config().dark_mode;
         theme::configure_fonts(&cc.egui_ctx);
-        theme::configure_visuals(&cc.egui_ctx);
+        theme::configure_visuals(&cc.egui_ctx, dark_mode);
 
         let max_texture_dim = cc
             .wgpu_render_state
@@ -507,12 +560,12 @@ impl ClipAegisApp {
                         )
                     } else {
                         format!(
-                            "Warning: global hotkey registration failed for {failed_list} (in use by another app)"
+                            "Global hotkey registration skipped for {failed_list} (in use by another app)"
                         )
                     };
                     startup_toast = Some(ToastNotice {
                         message: msg,
-                        accent: ACCENT_AMBER,
+                        tone: ToastTone::Warn,
                         expires_at: Instant::now() + Duration::from_secs(8),
                     });
                 }
@@ -520,13 +573,13 @@ impl ClipAegisApp {
             }
             Err(err) => {
                 let msg = if ar {
-                    format!("تحذير: تعذّر تشغيل مراقب الحافظة والاختصارات العالمية ({err})")
+                    format!("تعذّر تشغيل مراقب الحافظة والاختصارات العالمية ({err})")
                 } else {
-                    format!("Warning: clipboard monitor & global hotkeys failed to start ({err})")
+                    format!("Clipboard monitor & global hotkeys unavailable ({err})")
                 };
                 startup_toast = Some(ToastNotice {
                     message: msg,
-                    accent: ACCENT_CRIMSON,
+                    tone: ToastTone::Danger,
                     expires_at: Instant::now() + Duration::from_secs(10),
                 });
                 (None, None)
@@ -546,9 +599,11 @@ impl ClipAegisApp {
             data_dir: Some(data_dir),
             exclusions,
             exclusions_modal_open: false,
+            posture_drawer_open: false,
             exclusion_input: String::new(),
             exclusion_error: None,
             popup_mode,
+            hud_visible: true,
             filter: ClipFilter::All,
             search_query: String::new(),
             filtered_cache: Vec::new(),
@@ -578,14 +633,16 @@ impl ClipAegisApp {
         }
     }
 
+    #[cfg(windows)]
     pub fn new_demo_capture(
         cc: &eframe::CreationContext<'_>,
         vault: Vault,
         controller: DemoCaptureController,
         result_slot: Arc<Mutex<CaptureResultSlot>>,
     ) -> Self {
+        let dark_mode = vault.config().dark_mode;
         theme::configure_fonts(&cc.egui_ctx);
-        theme::configure_visuals(&cc.egui_ctx);
+        theme::configure_visuals(&cc.egui_ctx, dark_mode);
 
         let max_texture_dim = cc
             .wgpu_render_state
@@ -602,9 +659,11 @@ impl ClipAegisApp {
             data_dir: None,
             exclusions: ExclusionList::default_list(),
             exclusions_modal_open: false,
+            posture_drawer_open: false,
             exclusion_input: String::new(),
             exclusion_error: None,
             popup_mode: false,
+            hud_visible: true,
             filter: ClipFilter::All,
             search_query: String::new(),
             filtered_cache: Vec::new(),
@@ -638,15 +697,83 @@ impl ClipAegisApp {
         }
     }
 
+    /// Headless constructor used by automated UI control, theme, RTL, and security unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_for_headless_test(
+        ctx: &egui::Context,
+        vault: Vault,
+        data_dir: Option<PathBuf>,
+        popup_mode: bool,
+    ) -> Self {
+        let dark_mode = vault.config().dark_mode;
+        theme::configure_visuals(ctx, dark_mode);
+        let exclusions = match &data_dir {
+            Some(dir) => {
+                let mut list = ExclusionList::load_from_dir(dir);
+                list.ensure_builtins();
+                list
+            }
+            None => ExclusionList::default_list(),
+        };
+        let selected_id = vault.entries().first().map(|e| e.id.clone());
+
+        Self {
+            vault,
+            vault_revision: 1,
+            data_dir,
+            exclusions,
+            exclusions_modal_open: false,
+            posture_drawer_open: false,
+            exclusion_input: String::new(),
+            exclusion_error: None,
+            popup_mode,
+            hud_visible: true,
+            filter: ClipFilter::All,
+            search_query: String::new(),
+            filtered_cache: Vec::new(),
+            filtered_cache_rev: 0,
+            filtered_cache_filter: ClipFilter::All,
+            filtered_cache_query: String::new(),
+            focus_search_requested: false,
+            scroll_to_selected: false,
+            selected_id,
+            panic_armed_until: None,
+            secret_alert: None,
+            toast: None,
+            max_texture_dim: 4096,
+            textures: HashMap::new(),
+            texture_lru: VecDeque::new(),
+            failed_textures: HashSet::new(),
+            scrubbable_cache: HashMap::new(),
+            inspector_cache: None,
+            listener_rx: None,
+            _listener_handle: None,
+            capture_worker: None,
+            capture_epoch: 0,
+            last_dispatched_seq_no: None,
+            last_external_hwnd: None,
+            capture: None,
+            capture_slot: None,
+        }
+    }
+
     fn bump_vault_revision(&mut self) {
         self.vault_revision = self.vault_revision.wrapping_add(1);
     }
 
-    fn is_arabic(&self) -> bool {
+    pub(crate) fn is_arabic(&self) -> bool {
         self.vault.config().language_ar
     }
 
-    fn set_arabic(&mut self, ar: bool) {
+    pub(crate) fn is_dark_mode(&self) -> bool {
+        self.vault.config().dark_mode
+    }
+
+    fn palette(&self) -> ThemePalette {
+        theme::palette(self.is_dark_mode())
+    }
+
+    pub(crate) fn set_arabic(&mut self, ar: bool) {
         let mut cfg = self.vault.config().clone();
         cfg.language_ar = ar;
         let _ = self.vault.update_config(cfg);
@@ -655,7 +782,14 @@ impl ClipAegisApp {
         }
     }
 
-    fn set_incognito_mode(&mut self, paused: bool) {
+    pub(crate) fn set_dark_mode(&mut self, ctx: &egui::Context, dark: bool) {
+        let mut cfg = self.vault.config().clone();
+        cfg.dark_mode = dark;
+        let _ = self.vault.update_config(cfg);
+        theme::set_theme_mode(ctx, dark);
+    }
+
+    pub(crate) fn set_incognito_mode(&mut self, paused: bool) {
         let _ = self.vault.set_incognito(paused);
         if let Some(worker) = &self.capture_worker {
             worker.set_incognito(paused);
@@ -671,7 +805,7 @@ impl ClipAegisApp {
         }
         if let Some(dir) = &self.data_dir {
             if let Err(err) = self.exclusions.save_to_dir(dir) {
-                self.show_toast(err, ACCENT_CRIMSON);
+                self.show_toast(err, ToastTone::Danger);
             }
         }
     }
@@ -680,6 +814,7 @@ impl ClipAegisApp {
         let raw = self.exclusion_input.clone();
         match self.exclusions.add(&raw) {
             Ok(added) => {
+                self.exclusion_input.zeroize();
                 self.exclusion_input.clear();
                 self.exclusion_error = None;
                 self.persist_exclusions();
@@ -688,7 +823,7 @@ impl ClipAegisApp {
                 } else {
                     format!("Added {added} to excluded processes")
                 };
-                self.show_toast(msg, ACCENT_EMERALD);
+                self.show_toast(msg, ToastTone::Safe);
             }
             Err(err) => {
                 self.exclusion_error = Some(err);
@@ -716,7 +851,7 @@ impl ClipAegisApp {
         } else {
             "Restored default password-manager exclusions".to_owned()
         };
-        self.show_toast(msg, ACCENT_CYAN);
+        self.show_toast(msg, ToastTone::Accent);
     }
 
     /// Recomputes `self.filtered_cache` (indices into `self.vault.entries()`) ONLY when the vault
@@ -747,10 +882,15 @@ impl ClipAegisApp {
                 if !has_query {
                     Some((1000, idx))
                 } else {
+                    let bounded_text = prefix_on_char_boundary(&e.text, MAX_SEARCH_HAYSTACK_BYTES);
+                    let ocr_slice = match e.ocr_text.as_deref() {
+                        Some(ocr) if ocr != e.text.as_str() => {
+                            prefix_on_char_boundary(ocr, MAX_SEARCH_HAYSTACK_BYTES)
+                        }
+                        _ => "",
+                    };
                     let haystack = format!(
-                        "{} {} {} {}",
-                        e.text,
-                        e.ocr_text.as_deref().unwrap_or(""),
+                        "{bounded_text} {ocr_slice} {} {}",
                         e.source_app,
                         e.tags.join(" ")
                     );
@@ -863,12 +1003,7 @@ impl ClipAegisApp {
         for action in pending_hotkeys {
             match action {
                 HotkeyAction::TogglePopup => {
-                    if let Some(hwnd) = current_external_foreground_hwnd() {
-                        self.last_external_hwnd = Some(hwnd);
-                    }
-                    self.focus_search_requested = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.handle_toggle_popup_hotkey(ctx, is_focused);
                 }
                 HotkeyAction::PasteRedacted => {
                     self.handle_hotkey_paste_redacted();
@@ -884,7 +1019,22 @@ impl ClipAegisApp {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 
-    fn raise_secret_alert(
+    fn handle_toggle_popup_hotkey(&mut self, ctx: &egui::Context, is_focused: bool) {
+        if self.popup_mode && self.hud_visible && is_focused {
+            self.hud_visible = false;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            return;
+        }
+        if let Some(hwnd) = current_external_foreground_hwnd() {
+            self.last_external_hwnd = Some(hwnd);
+        }
+        self.hud_visible = true;
+        self.focus_search_requested = true;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    pub(crate) fn raise_secret_alert(
         &mut self,
         rule_name: String,
         masked_preview: String,
@@ -901,11 +1051,27 @@ impl ClipAegisApp {
         if active_auto_clear {
             schedule_secret_auto_clear(seq_no, clamped_secs);
         }
+
+        // Defense-in-depth: scan full input BEFORE truncation so a truncated raw secret can
+        // never slip below a detector's minimum length and leak secret entropy into the banner.
+        let safe_rule = sanitize_single_line_display(&rule_name, 36);
+        let safe_source = sanitize_single_line_display(&source_app, 32);
+        let safe_preview = if !scan_secrets(&masked_preview).is_empty() {
+            "[REDACTED]".to_owned()
+        } else {
+            let candidate = sanitize_single_line_display(&masked_preview, 24);
+            if candidate.is_empty() || !scan_secrets(&candidate).is_empty() {
+                "[REDACTED]".to_owned()
+            } else {
+                candidate
+            }
+        };
+
         self.secret_alert = Some(ActiveSecretAlert {
             banner: SecretShieldBanner {
-                rule_name,
-                masked_preview,
-                source_app,
+                rule_name: safe_rule,
+                masked_preview: safe_preview,
+                source_app: safe_source,
                 remaining_secs: clamped_secs,
             },
             auto_clear_at,
@@ -919,20 +1085,22 @@ impl ClipAegisApp {
         }
         match outcome {
             CaptureOutcome::ExcludedByFormat { reason } => {
+                let safe_reason = sanitize_single_line_display(&reason, 80);
                 let msg = if self.is_arabic() {
-                    format!("تم استبعاد عنصر مدير كلمات المرور ({reason}) | 0 كتابة على القرص")
+                    format!("تم استبعاد عنصر مدير كلمات المرور ({safe_reason}) · 0 كتابة على القرص")
                 } else {
-                    format!("Excluded password-manager item ({reason}) | 0 Disk Writes")
+                    format!("Excluded password-manager item ({safe_reason}) · 0 disk writes")
                 };
-                self.show_toast(msg, ACCENT_EMERALD);
+                self.show_toast(msg, ToastTone::Safe);
             }
             CaptureOutcome::ExcludedApp { app_name } => {
+                let safe_app = sanitize_single_line_display(&app_name, 48);
                 let msg = if self.is_arabic() {
-                    format!("تم استبعاد التطبيق ({app_name}) | 0 كتابة على القرص")
+                    format!("تم استبعاد التطبيق ({safe_app}) · 0 كتابة على القرص")
                 } else {
-                    format!("Excluded app ({app_name}) | 0 Disk Writes")
+                    format!("Excluded app ({safe_app}) · 0 disk writes")
                 };
-                self.show_toast(msg, ACCENT_EMERALD);
+                self.show_toast(msg, ToastTone::Safe);
             }
             CaptureOutcome::BlockedSecret {
                 rule_name,
@@ -942,9 +1110,9 @@ impl ClipAegisApp {
                 auto_clear_clipboard,
             } => {
                 self.raise_secret_alert(
-                    rule_name,
-                    masked_preview,
-                    source_app,
+                    rule_name.to_string(),
+                    masked_preview.to_string(),
+                    source_app.to_string(),
                     seq_no,
                     auto_clear_clipboard,
                 );
@@ -966,7 +1134,7 @@ impl ClipAegisApp {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        self.show_toast(format!("Vault save blocked: {err}"), ACCENT_CRIMSON);
+                        self.show_toast(format!("Vault save blocked: {err}"), ToastTone::Danger);
                     }
                 }
             }
@@ -991,7 +1159,7 @@ impl ClipAegisApp {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        self.show_toast(format!("Vault save blocked: {err}"), ACCENT_CRIMSON);
+                        self.show_toast(format!("Vault save blocked: {err}"), ToastTone::Danger);
                     }
                 }
             }
@@ -1011,10 +1179,9 @@ impl ClipAegisApp {
                     let msg = if ar {
                         "تم إيقاف اللصق لحماية أسرار لم يتم تنقيحها بالكامل".to_owned()
                     } else {
-                        "Redacted auto-paste aborted fail-closed: residual secret detected"
-                            .to_owned()
+                        "Redacted paste aborted fail-closed: residual secret detected".to_owned()
                     };
-                    self.show_toast(msg, ACCENT_CRIMSON);
+                    self.show_toast(msg, ToastTone::Danger);
                     return;
                 }
                 let target = self.last_external_hwnd;
@@ -1025,7 +1192,7 @@ impl ClipAegisApp {
                                 format!("تم اللصق المنقّح خلال {} ms", outcome.elapsed.as_millis())
                             } else {
                                 format!(
-                                    "Redacted auto-paste completed in {} ms",
+                                    "Redacted paste completed in {} ms",
                                     outcome.elapsed.as_millis()
                                 )
                             }
@@ -1035,10 +1202,11 @@ impl ClipAegisApp {
                             "Redacted text copied to clipboard (no external target window)"
                                 .to_owned()
                         };
-                        self.show_toast(msg, ACCENT_EMERALD);
+                        self.show_toast(msg, ToastTone::Safe);
                     }
-                    Err(err) => self.show_toast(format!("Auto-paste error: {err}"), ACCENT_CRIMSON),
+                    Err(err) => self.show_toast(format!("Paste error: {err}"), ToastTone::Danger),
                 }
+                redacted.zeroize();
             }
             Ok(_) => {
                 let msg = if ar {
@@ -1047,9 +1215,9 @@ impl ClipAegisApp {
                     "Clipboard has no redaction-eligible text (empty, image, or excluded source)"
                         .to_owned()
                 };
-                self.show_toast(msg, ACCENT_AMBER);
+                self.show_toast(msg, ToastTone::Warn);
             }
-            Err(err) => self.show_toast(format!("Clipboard read failed: {err}"), ACCENT_CRIMSON),
+            Err(err) => self.show_toast(format!("Clipboard read failed: {err}"), ToastTone::Danger),
         }
     }
 
@@ -1063,13 +1231,13 @@ impl ClipAegisApp {
             let msg = if self.is_arabic() {
                 "اضغط Ctrl+Alt+Backspace مرة أخرى خلال ثانيتين للمسح الطارئ".to_owned()
             } else {
-                "Press Ctrl+Alt+Backspace again within 2 s to WIPE".to_owned()
+                "Press Ctrl+Alt+Backspace again within 2s to wipe vault & clipboard".to_owned()
             };
-            self.show_toast(msg, ACCENT_CRIMSON);
+            self.show_toast(msg, ToastTone::Danger);
         }
     }
 
-    fn execute_panic_wipe(&mut self) {
+    pub(crate) fn execute_panic_wipe(&mut self) {
         self.panic_armed_until = None;
         let ar = self.is_arabic();
         let started = Instant::now();
@@ -1085,21 +1253,13 @@ impl ClipAegisApp {
         let clip_res = clear_clipboard_now();
         let total_elapsed = started.elapsed();
 
-        // Always clear all GUI plaintext caches, GPU textures, search buffers, and alerts
-        // unconditionally even if `vault.panic_wipe()` returned a partial error.
-        self.textures.clear();
-        self.texture_lru.clear();
-        self.failed_textures.clear();
-        self.scrubbable_cache.clear();
-        self.inspector_cache = None;
-        self.filtered_cache.clear();
+        // Always zeroize & clear ALL GUI plaintext caches, GPU textures, search buffers, inputs,
+        // modals, and alerts unconditionally even if `vault.panic_wipe()` returned a partial error.
+        self.clear_sensitive_ui_buffers();
+        self.exclusions_modal_open = false;
+        self.posture_drawer_open = false;
+        self.exclusion_error = None;
         self.bump_vault_revision();
-        self.search_query.zeroize();
-        self.search_query.clear();
-        self.filtered_cache_query.zeroize();
-        self.filtered_cache_query.clear();
-        self.selected_id = None;
-        self.secret_alert = None;
         if let Some(worker) = &self.capture_worker {
             while worker.result_rx.try_recv().is_ok() {}
         }
@@ -1108,36 +1268,36 @@ impl ClipAegisApp {
             (Ok(_), Ok(())) => {
                 let ms = total_elapsed.as_secs_f64() * 1000.0;
                 let msg = if ar {
-                    format!("اكتمل المسح الطارئ خلال {ms:.2} ms | تم إتلاف المفتاح والخزنة والحافظة")
+                    format!("اكتمل المسح الطارئ خلال {ms:.2} ms · تم إتلاف المفتاح والخزنة والحافظة")
                 } else {
-                    format!("Panic Wipe completed in {ms:.2} ms | Key, Vault & Clipboard destroyed")
+                    format!("Panic wipe completed in {ms:.2} ms · Key, vault & clipboard cleared")
                 };
-                self.show_toast(msg, ACCENT_CRIMSON);
+                self.show_toast(msg, ToastTone::Danger);
             }
             (Err(err), _) => self.show_toast(
-                format!("Panic Wipe partial failure (RAM & clipboard cleared): {err}"),
-                ACCENT_CRIMSON,
+                format!("Panic wipe partial failure (RAM & clipboard cleared): {err}"),
+                ToastTone::Danger,
             ),
             (Ok(_), Err(clip_err)) => self.show_toast(
                 format!("Vault wiped, but OS clipboard clear failed: {clip_err}"),
-                ACCENT_CRIMSON,
+                ToastTone::Danger,
             ),
         }
     }
 
-    fn show_toast(&mut self, message: String, accent: Color32) {
+    fn show_toast(&mut self, message: String, tone: ToastTone) {
         self.toast = Some(ToastNotice {
-            message,
-            accent,
+            message: sanitize_single_line_display(&message, 180),
+            tone,
             expires_at: Instant::now() + Duration::from_secs(4),
         });
     }
 
-    fn execute_clip_action(&mut self, entry: &ClipEntry, action: ClipAction) {
+    pub(crate) fn execute_clip_action(&mut self, entry: &ClipEntry, action: ClipAction) {
         let ar = self.is_arabic();
         match action {
             ClipAction::AutoPaste => {
-                let text = entry.text.clone();
+                let mut text = Zeroizing::new(entry.text.clone());
                 match restore_focus_and_autopaste(self.last_external_hwnd, &text) {
                     Ok(outcome) => {
                         let msg = if outcome.pasted_to_target {
@@ -1151,13 +1311,14 @@ impl ClipAegisApp {
                         } else {
                             "Copied to clipboard (no external target window)".to_owned()
                         };
-                        self.show_toast(msg, ACCENT_CYAN);
+                        self.show_toast(msg, ToastTone::Accent);
                     }
-                    Err(e) => self.show_toast(format!("Paste failed: {e}"), ACCENT_CRIMSON),
+                    Err(e) => self.show_toast(format!("Paste failed: {e}"), ToastTone::Danger),
                 }
+                text.zeroize();
             }
             ClipAction::PasteClean => {
-                let cleaned = clean_tracking_urls(&entry.text);
+                let mut cleaned = Zeroizing::new(clean_tracking_urls(&entry.text));
                 match restore_focus_and_autopaste(self.last_external_hwnd, &cleaned) {
                     Ok(outcome) => {
                         let msg = if outcome.pasted_to_target {
@@ -1174,13 +1335,16 @@ impl ClipAegisApp {
                         } else {
                             "Clean URL copied to clipboard (no external target window)".to_owned()
                         };
-                        self.show_toast(msg, ACCENT_EMERALD);
+                        self.show_toast(msg, ToastTone::Safe);
                     }
-                    Err(e) => self.show_toast(format!("Paste clean failed: {e}"), ACCENT_CRIMSON),
+                    Err(e) => {
+                        self.show_toast(format!("Paste clean failed: {e}"), ToastTone::Danger)
+                    }
                 }
+                cleaned.zeroize();
             }
             ClipAction::PasteRedacted => {
-                let mut redacted = sanitize_and_redact(&entry.text);
+                let mut redacted = Zeroizing::new(sanitize_and_redact(&entry.text));
                 if !scan_secrets(&redacted).is_empty() {
                     redacted.zeroize();
                     let msg = if ar {
@@ -1188,7 +1352,7 @@ impl ClipAegisApp {
                     } else {
                         "Paste redacted aborted fail-closed: residual secret detected".to_owned()
                     };
-                    self.show_toast(msg, ACCENT_CRIMSON);
+                    self.show_toast(msg, ToastTone::Danger);
                     return;
                 }
                 match restore_focus_and_autopaste(self.last_external_hwnd, &redacted) {
@@ -1198,22 +1362,23 @@ impl ClipAegisApp {
                                 format!("تم اللصق المنقّح خلال {} ms", outcome.elapsed.as_millis())
                             } else {
                                 format!(
-                                    "AI-Safe Redacted pasted in {} ms",
+                                    "AI-safe redacted pasted in {} ms",
                                     outcome.elapsed.as_millis()
                                 )
                             }
                         } else if ar {
                             "تم نسخ النص المنقّح إلى الحافظة (لا توجد نافذة خارجية نشطة)".to_owned()
                         } else {
-                            "AI-Safe Redacted copied to clipboard (no external target window)"
+                            "AI-safe redacted copied to clipboard (no external target window)"
                                 .to_owned()
                         };
-                        self.show_toast(msg, ACCENT_EMERALD);
+                        self.show_toast(msg, ToastTone::Safe);
                     }
                     Err(e) => {
-                        self.show_toast(format!("Paste redacted failed: {e}"), ACCENT_CRIMSON);
+                        self.show_toast(format!("Paste redacted failed: {e}"), ToastTone::Danger);
                     }
                 }
+                redacted.zeroize();
             }
             ClipAction::TogglePin => {
                 if let Ok(pinned) = self.vault.toggle_pin(&entry.id) {
@@ -1224,11 +1389,12 @@ impl ClipAegisApp {
                         (false, true) => "Clip pinned (protected from eviction)".to_owned(),
                         (false, false) => "Clip unpinned".to_owned(),
                     };
-                    self.show_toast(msg, ACCENT_CYAN);
+                    self.show_toast(msg, ToastTone::Accent);
                 }
             }
             ClipAction::CopyOcr => {
-                let ocr_text = entry.ocr_text.clone().unwrap_or_else(|| entry.text.clone());
+                let mut ocr_text =
+                    Zeroizing::new(entry.ocr_text.clone().unwrap_or_else(|| entry.text.clone()));
                 match write_clipboard_text(&ocr_text, true, true) {
                     Ok(_) => {
                         let msg = if ar {
@@ -1236,10 +1402,11 @@ impl ClipAegisApp {
                         } else {
                             "Copied extracted OCR text".to_owned()
                         };
-                        self.show_toast(msg, ACCENT_VIOLET);
+                        self.show_toast(msg, ToastTone::Accent);
                     }
-                    Err(e) => self.show_toast(format!("Copy OCR failed: {e}"), ACCENT_CRIMSON),
+                    Err(e) => self.show_toast(format!("Copy OCR failed: {e}"), ToastTone::Danger),
                 }
+                ocr_text.zeroize();
             }
             ClipAction::Delete => {
                 self.textures.remove(&entry.id);
@@ -1261,7 +1428,7 @@ impl ClipAegisApp {
                     } else {
                         "Clip permanently removed from vault".to_owned()
                     };
-                    self.show_toast(msg, ACCENT_AMBER);
+                    self.show_toast(msg, ToastTone::Warn);
                 }
             }
         }
@@ -1272,7 +1439,7 @@ impl ClipAegisApp {
             return;
         }
 
-        // Safety panic chord always stays active even if a modal is open
+        // Safety panic chord always stays active even if a modal is open.
         let ctrl_alt_bksp = ctx.input(|i| is_non_repeat_panic_chord(&i.events));
         if ctrl_alt_bksp {
             self.handle_panic_hotkey_press();
@@ -1281,22 +1448,26 @@ impl ClipAegisApp {
 
         let search_id = search_input_id();
         let search_focused = ctx.memory(|m| m.has_focus(search_id));
+        let overlay_open = self.exclusions_modal_open || self.posture_drawer_open;
 
-        // Layered Esc handling: Close modal -> Clear search -> Hide HUD / Blur search
-        if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
+        // Layered Esc handling: Close modal/drawer -> Clear search -> Hide HUD / Blur search
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             match resolve_escape_action(
-                self.exclusions_modal_open,
+                overlay_open,
                 !self.search_query.is_empty(),
                 search_focused,
                 self.popup_mode,
             ) {
                 EscapeAction::CloseModal => {
-                    self.exclusions_modal_open = false;
-                    self.exclusion_error = None;
+                    if self.exclusions_modal_open {
+                        self.exclusions_modal_open = false;
+                        self.exclusion_error = None;
+                    } else {
+                        self.posture_drawer_open = false;
+                    }
                 }
                 EscapeAction::ClearSearch => {
+                    self.search_query.zeroize();
                     self.search_query.clear();
                 }
                 EscapeAction::BlurSearch => {
@@ -1304,6 +1475,7 @@ impl ClipAegisApp {
                 }
                 EscapeAction::HideHud => {
                     ctx.memory_mut(|m| m.surrender_focus(search_id));
+                    self.hud_visible = false;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 }
                 EscapeAction::NoOp => {}
@@ -1311,23 +1483,32 @@ impl ClipAegisApp {
             return;
         }
 
-        // Do not let vault shortcuts fire behind an open modal
+        // Do not let vault shortcuts fire behind an open modal.
         if self.exclusions_modal_open {
             return;
         }
 
+        // In-window Alt+V fallback (mirrors global TogglePopup hotkey if OS registration collided)
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::V)) {
+            let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+            self.handle_toggle_popup_hotkey(ctx, is_focused);
+            return;
+        }
+
+        // In-window Ctrl+Shift+R fallback (mirrors global live-clipboard Paste Redacted hotkey)
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::R)) {
+            self.handle_hotkey_paste_redacted();
+            return;
+        }
+
         // Ctrl+F focuses the vault search box
-        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F))
-        {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F)) {
             ctx.memory_mut(|m| m.request_focus(search_id));
             return;
         }
 
         // Tab toggles focus between search input and keyboard-only list navigation (1..9 / P / Del)
-        if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
-        {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
             if search_focused {
                 ctx.memory_mut(|m| m.surrender_focus(search_id));
             } else {
@@ -1337,9 +1518,7 @@ impl ClipAegisApp {
         }
 
         // Ctrl+I toggles Incognito Pause mode
-        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::I))
-        {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::I)) {
             let next = !self.vault.is_incognito();
             self.set_incognito_mode(next);
             return;
@@ -1354,19 +1533,17 @@ impl ClipAegisApp {
             Key::Num5,
             Key::Num6,
         ];
-        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift) {
-            for (slot, key) in pinned_keys.iter().enumerate() {
-                if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, *key)) {
-                    let target = pinned_strip_entries(self.vault.entries(), PINNED_STRIP_MAX)
-                        .get(slot)
-                        .copied()
-                        .cloned();
-                    if let Some(entry) = target {
-                        self.selected_id = Some(entry.id.clone());
-                        self.execute_clip_action(&entry, ClipAction::AutoPaste);
-                    }
-                    return;
+        for (slot, key) in pinned_keys.iter().enumerate() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, *key)) {
+                let target = pinned_strip_entries(self.vault.entries(), PINNED_STRIP_MAX)
+                    .get(slot)
+                    .copied()
+                    .cloned();
+                if let Some(entry) = target {
+                    self.selected_id = Some(entry.id.clone());
+                    self.execute_clip_action(&entry, ClipAction::AutoPaste);
                 }
+                return;
             }
         }
 
@@ -1402,9 +1579,7 @@ impl ClipAegisApp {
 
         let selected_entry_idx = filtered_indices.get(selected_pos).copied();
 
-        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::R))
-        {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::R)) {
             if let Some(entry) = selected_entry_idx
                 .and_then(|idx| self.vault.entries().get(idx))
                 .cloned()
@@ -1414,9 +1589,7 @@ impl ClipAegisApp {
             return;
         }
 
-        if ctx.input(|i| i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter))
-        {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter)) {
             if let Some(entry) = selected_entry_idx
                 .and_then(|idx| self.vault.entries().get(idx))
                 .cloned()
@@ -1426,9 +1599,7 @@ impl ClipAegisApp {
             return;
         }
 
-        if ctx.input(|i| !i.modifiers.any())
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
-        {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             if let Some(entry) = selected_entry_idx
                 .and_then(|idx| self.vault.entries().get(idx))
                 .cloned()
@@ -1628,8 +1799,6 @@ impl ClipAegisApp {
         };
         let mut rgba = dyn_img.to_rgba8();
 
-        // Clamp uploaded texture to min(GPU max_texture_dimension_2d, MAX_PREVIEW_TEXTURE_DIM)
-        // to prevent adapter panics and slash VRAM footprint under high image counts.
         let upload_cap = self.max_texture_dim.clamp(64, MAX_PREVIEW_TEXTURE_DIM);
         if rgba.width() > upload_cap || rgba.height() > upload_cap {
             let scale = f64::from(upload_cap) / f64::from(rgba.width().max(rgba.height()));
@@ -1650,7 +1819,7 @@ impl ClipAegisApp {
         Some(handle)
     }
 
-    fn apply_demo_scene_if_needed(&mut self) {
+    fn apply_demo_scene_if_needed(&mut self, ctx: &egui::Context) {
         let Some(ctrl) = self.capture.as_mut() else {
             return;
         };
@@ -1664,12 +1833,14 @@ impl ClipAegisApp {
         ctrl.mark_scene_applied();
 
         self.set_arabic(scene.arabic);
+        self.set_dark_mode(ctx, scene.dark_mode);
         self.popup_mode = scene.popup_mode;
         self.set_incognito_mode(scene.incognito);
         self.filter = scene.filter;
         self.search_query = scene.search_query.to_owned();
         self.selected_id = Some(target_id);
         self.exclusions_modal_open = false;
+        self.posture_drawer_open = false;
         self.bump_vault_revision();
         self.secret_alert = Some(ActiveSecretAlert {
             banner: demo_secret_banner(),
@@ -1687,513 +1858,764 @@ impl ClipAegisApp {
         }
     }
 
+    /// Minimal native top bar: App mark + subtle status dot, Incognito toggle, Theme Light/Dark
+    /// toggle, EN/العربية toggle, Exclusions button, and Panic Wipe danger action.
     fn render_top_header(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let p = self.palette();
         let ar = self.is_arabic();
+        let dark = self.is_dark_mode();
         let s = i18n::strings(ar);
         let blocked_count = self.vault.config().blocked_secrets_count;
         let incognito = self.vault.is_incognito();
+        let excluded_len = self.exclusions.len();
         let panic_armed = self
             .panic_armed_until
             .is_some_and(|until| Instant::now() < until);
-        let mut trigger_live_redact_paste = false;
+
+        let mut toggle_posture = false;
+        let mut toggle_exclusions = false;
+        let mut toggle_theme = false;
+        let mut toggle_lang = false;
+        let mut toggle_incognito = false;
+        let mut panic_clicked = false;
 
         egui::Panel::top("aegis_top_header")
             .frame(
                 Frame::new()
-                    .fill(SURFACE_SLATE)
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                    .fill(p.panel)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .stroke(Stroke::NONE),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Brand emblem + title
-                    let shield_rect = icons::icon_slot(ui, 34.0);
-                    icons::draw_aegis_shield(ui.painter(), shield_rect, ACCENT_CYAN, ACCENT_EMERALD);
+                    ui.spacing_mut().item_spacing.x = 8.0;
 
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("ClipAegis")
-                                    .size(18.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            render_pill_badge(
-                                ui,
-                                concat!("v", env!("CARGO_PKG_VERSION")),
-                                ACCENT_CYAN_SOFT,
-                                ACCENT_CYAN,
-                                ACCENT_CYAN,
-                            );
-                            if self.popup_mode {
-                                render_pill_badge(
-                                    ui,
-                                    "HUD Alt+V",
-                                    ACCENT_VIOLET_SOFT,
-                                    ACCENT_VIOLET,
-                                    ACCENT_VIOLET,
-                                );
-                            }
-                        });
-                        if ar {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(s.subtitle_ar)
-                                        .size(11.5)
-                                        .color(TEXT_SECONDARY),
-                                );
-                                render_pill_badge(
-                                    ui,
-                                    "DPAPI",
-                                    SURFACE_ELEVATED,
-                                    BORDER_SUBTLE,
-                                    ACCENT_CYAN,
-                                );
-                            });
+                    // Brand mark + clean title
+                    let shield_rect = icons::icon_slot(ui, 22.0);
+                    icons::draw_aegis_shield(ui.painter(), shield_rect, p.accent, p.safe);
+
+                    ui.label(
+                        RichText::new("ClipAegis")
+                            .size(15.5)
+                            .strong()
+                            .color(p.ink_primary),
+                    );
+                    ui.label(
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .size(11.0)
+                            .color(p.ink_muted),
+                    );
+
+                    ui.add_space(4.0);
+
+                    // Subtle status dot + clickable status trigger for Security Posture drawer
+                    let dot_color = if incognito { p.warn } else { p.safe };
+                    let status_text = if incognito {
+                        s.status_paused
+                    } else {
+                        s.status_encrypted
+                    };
+                    let status_resp = Frame::new()
+                        .fill(if self.posture_drawer_open {
+                            p.elevated
                         } else {
-                            ui.label(
-                                RichText::new(s.subtitle_en)
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            );
-                        }
-                    });
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if self.posture_drawer_open {
+                            Stroke::new(1.0, p.hairline)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let (dot_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                ui.painter()
+                                    .circle_filled(dot_rect.center(), 3.5, dot_color);
+                                ui.label(
+                                    RichText::new(status_text).size(11.5).color(p.ink_secondary),
+                                );
+                                if blocked_count > 0 && !self.popup_mode {
+                                    ui.label(RichText::new("·").size(11.5).color(p.ink_muted));
+                                    if ar {
+                                        ui.label(
+                                            RichText::new(s.blocked_label)
+                                                .size(11.5)
+                                                .color(p.ink_muted),
+                                        );
+                                        ui.label(
+                                            RichText::new(blocked_count.to_string())
+                                                .size(11.5)
+                                                .color(p.ink_secondary),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(format!("{blocked_count} blocked"))
+                                                .size(11.5)
+                                                .color(p.ink_muted),
+                                        );
+                                    }
+                                }
+                            });
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_text(s.btn_posture_details);
 
+                    if status_resp.hovered() && !self.posture_drawer_open {
+                        ui.painter().rect_stroke(
+                            status_resp.rect,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0, p.hairline),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    if status_resp.clicked() {
+                        toggle_posture = true;
+                    }
+
+                    // Right-aligned calm native controls (zero rainbow pill soup)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
 
-                        // Panic Wipe (<10 ms) two-click armed button
-                        let (wipe_fill, wipe_stroke, wipe_text_color, wipe_label) = if panic_armed {
+                        // 1. Panic Wipe danger action
+                        let (wipe_fill, wipe_stroke, wipe_fg, wipe_label) = if panic_armed {
                             (
-                                ACCENT_CRIMSON,
-                                ACCENT_CRIMSON,
-                                TEXT_PRIMARY,
+                                p.danger,
+                                Stroke::new(1.0, p.danger),
+                                p.accent_ink,
                                 s.panic_confirm,
                             )
                         } else {
                             (
-                                ACCENT_CRIMSON_SOFT,
-                                ACCENT_CRIMSON,
-                                Color32::from_rgb(0xFC, 0xA5, 0xA5),
+                                Color32::TRANSPARENT,
+                                Stroke::new(1.0, p.hairline),
+                                p.danger,
                                 s.panic_wipe,
                             )
                         };
-                        let wipe_clicked = render_icon_action_pill(
+                        if render_native_button(
                             ui,
+                            p,
                             wipe_fill,
                             wipe_stroke,
-                            wipe_text_color,
+                            wipe_fg,
                             wipe_label,
-                            Some("<10 ms"),
-                            |p, r| icons::draw_bolt_wipe_icon(p, r, wipe_text_color),
-                        );
-                        if wipe_clicked {
                             if panic_armed {
-                                self.execute_panic_wipe();
+                                Some("Click again to wipe vault & clipboard")
                             } else {
-                                self.panic_armed_until =
-                                    Some(Instant::now() + Duration::from_secs(5));
-                                let msg = if ar {
-                                    "المسح الطارئ جاهز — انقر مرة أخرى خلال 5 ثوانٍ لإتلاف الخزنة والمفتاح"
-                                        .to_owned()
-                                } else {
-                                    "Panic Wipe ARMED — click again within 5s to destroy vault & key"
-                                        .to_owned()
-                                };
-                                self.show_toast(msg, ACCENT_CRIMSON);
-                            }
+                                Some("Ctrl+Alt+Backspace x2")
+                            },
+                            |painter, r| icons::draw_bolt_wipe_icon(painter, r, wipe_fg),
+                        ) {
+                            panic_clicked = true;
                         }
 
-                        // English / العربية live toggle
-                        let lang_clicked = render_icon_action_pill(
+                        // 2. Exclusions manager button
+                        let ex_label = format!("{} ({excluded_len})", s.btn_exclusions);
+                        let (ex_fill, ex_stroke, ex_fg) = if self.exclusions_modal_open {
+                            (p.accent_soft, Stroke::new(1.0, p.accent), p.accent)
+                        } else {
+                            (
+                                Color32::TRANSPARENT,
+                                Stroke::new(1.0, p.hairline),
+                                p.ink_secondary,
+                            )
+                        };
+                        if render_native_button(
                             ui,
-                            SURFACE_ELEVATED,
-                            BORDER_SUBTLE,
-                            TEXT_PRIMARY,
+                            p,
+                            ex_fill,
+                            ex_stroke,
+                            ex_fg,
+                            &ex_label,
+                            Some(s.exclusions_footer_tooltip),
+                            |painter, r| icons::draw_exclusions_icon(painter, r, ex_fg),
+                        ) {
+                            toggle_exclusions = true;
+                        }
+
+                        // 3. Language EN / العربية toggle
+                        if render_native_button(
+                            ui,
+                            p,
+                            Color32::TRANSPARENT,
+                            Stroke::new(1.0, p.hairline),
+                            p.ink_secondary,
                             s.lang_toggle_target,
                             None,
-                            |p, r| icons::draw_globe_icon(p, r, ACCENT_CYAN),
-                        );
-                        if lang_clicked {
-                            self.set_arabic(!ar);
+                            |painter, r| icons::draw_globe_icon(painter, r, p.ink_secondary),
+                        ) {
+                            toggle_lang = true;
                         }
 
-                        // Incognito Pause toggle (Ctrl+I)
-                        let (inc_fill, inc_border, inc_fg, inc_label) = if incognito {
+                        // 4. Light / Dark theme toggle
+                        let (theme_label, theme_tip) = if dark {
+                            (s.theme_light, s.theme_tooltip_to_light)
+                        } else {
+                            (s.theme_dark, s.theme_tooltip_to_dark)
+                        };
+                        if render_native_button(
+                            ui,
+                            p,
+                            Color32::TRANSPARENT,
+                            Stroke::new(1.0, p.hairline),
+                            p.ink_secondary,
+                            theme_label,
+                            Some(theme_tip),
+                            |painter, r| {
+                                if dark {
+                                    icons::draw_sun_icon(painter, r, p.ink_secondary);
+                                } else {
+                                    icons::draw_moon_icon(painter, r, p.ink_secondary);
+                                }
+                            },
+                        ) {
+                            toggle_theme = true;
+                        }
+
+                        // 5. Incognito Pause toggle (Ctrl+I)
+                        let (inc_fill, inc_stroke, inc_fg, inc_label) = if incognito {
                             (
-                                ACCENT_AMBER_SOFT,
-                                ACCENT_AMBER,
-                                ACCENT_AMBER,
+                                p.warn_soft,
+                                Stroke::new(1.0, p.warn),
+                                p.warn,
                                 s.incognito_active,
                             )
                         } else {
                             (
-                                SURFACE_ELEVATED,
-                                BORDER_SUBTLE,
-                                TEXT_SECONDARY,
+                                Color32::TRANSPARENT,
+                                Stroke::new(1.0, p.hairline),
+                                p.ink_secondary,
                                 s.incognito_off,
                             )
                         };
-                        let inc_clicked = render_icon_action_pill(
+                        if render_native_button(
                             ui,
+                            p,
                             inc_fill,
-                            inc_border,
+                            inc_stroke,
                             inc_fg,
                             inc_label,
                             Some("Ctrl+I"),
-                            |p, r| icons::draw_incognito_icon(p, r, inc_fg),
-                        );
-                        if inc_clicked {
-                            self.set_incognito_mode(!incognito);
+                            |painter, r| icons::draw_incognito_icon(painter, r, inc_fg),
+                        ) {
+                            toggle_incognito = true;
                         }
-
-                        // Blocked Secrets Shield Counter pill (BiDi-isolated digits & Arabic)
-                        Frame::new()
-                            .fill(ACCENT_AMBER_SOFT)
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(0x92, 0x5E, 0x0A)))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(9, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    if ar {
-                                        ui.label(
-                                            RichText::new(s.zero_disk_unit)
-                                                .size(11.5)
-                                                .color(ACCENT_EMERALD),
-                                        );
-                                        ui.label(
-                                            RichText::new("0")
-                                                .size(11.5)
-                                                .strong()
-                                                .color(ACCENT_EMERALD),
-                                        );
-                                        ui.label(
-                                            RichText::new("|").size(11.0).color(TEXT_MUTED),
-                                        );
-                                        ui.label(
-                                            RichText::new(s.blocked_label)
-                                                .size(11.5)
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        ui.label(
-                                            RichText::new(blocked_count.to_string())
-                                                .size(12.0)
-                                                .strong()
-                                                .color(ACCENT_AMBER),
-                                        );
-                                        let r = icons::icon_slot(ui, 14.0);
-                                        icons::draw_warning_icon(ui.painter(), r, ACCENT_AMBER);
-                                    } else {
-                                        let r = icons::icon_slot(ui, 14.0);
-                                        icons::draw_warning_icon(ui.painter(), r, ACCENT_AMBER);
-                                        ui.label(
-                                            RichText::new(blocked_count.to_string())
-                                                .size(12.0)
-                                                .strong()
-                                                .color(ACCENT_AMBER),
-                                        );
-                                        ui.label(
-                                            RichText::new(s.blocked_label)
-                                                .size(11.5)
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        ui.label(
-                                            RichText::new("|").size(11.0).color(TEXT_MUTED),
-                                        );
-                                        ui.label(
-                                            RichText::new(s.zero_disk_label)
-                                                .size(11.5)
-                                                .color(ACCENT_EMERALD),
-                                        );
-                                    }
-                                });
-                            });
-
-                        // DPAPI + AES-256-GCM Encryption status pill
-                        Frame::new()
-                            .fill(ACCENT_EMERALD_SOFT)
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(0x0E, 0x74, 0x52)))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(9, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    let r = icons::icon_slot(ui, 14.0);
-                                    icons::draw_lock_icon(ui.painter(), r, ACCENT_EMERALD);
-                                    ui.label(
-                                        RichText::new("DPAPI + AES-256-GCM")
-                                            .size(11.5)
-                                            .strong()
-                                            .color(ACCENT_EMERALD),
-                                    );
-                                });
-                            });
                     });
                 });
 
-                // C2: "Secret Blocked!" Live Toast & Quick-Sanitize Action Banner
-                if let Some(alert) = &self.secret_alert {
-                    let secs = match alert.auto_clear_at {
-                        Some(exp) => exp.saturating_duration_since(Instant::now()).as_secs(),
-                        None => alert.banner.remaining_secs,
-                    };
-                    let rule_text = truncate_badge(&alert.banner.rule_name, 26);
-                    let preview_text = truncate_badge(&alert.banner.masked_preview, 18);
-                    let source_text = truncate_badge(&alert.banner.source_app, 22);
-
-                    ui.add_space(7.0);
-                    Frame::new()
-                        .fill(Color32::from_rgb(0x28, 0x18, 0x12))
-                        .stroke(Stroke::new(1.0, ACCENT_AMBER))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let r = icons::icon_slot(ui, 15.0);
-                                icons::draw_warning_icon(ui.painter(), r, ACCENT_AMBER);
-                                ui.label(
-                                    RichText::new(s.secret_blocked_title)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(Color32::from_rgb(0xFD, 0xBA, 0x74)),
-                                );
-                                render_pill_badge(
-                                    ui,
-                                    &rule_text,
-                                    ACCENT_CRIMSON_SOFT,
-                                    ACCENT_CRIMSON,
-                                    Color32::from_rgb(0xFC, 0xA5, 0xA5),
-                                );
-                                render_pill_badge(
-                                    ui,
-                                    &preview_text,
-                                    SURFACE_ELEVATED,
-                                    BORDER_SUBTLE,
-                                    TEXT_PRIMARY,
-                                );
-                                render_pill_badge(
-                                    ui,
-                                    &source_text,
-                                    SURFACE_ELEVATED,
-                                    BORDER_SUBTLE,
-                                    ACCENT_CYAN,
-                                );
-                                if ar {
-                                    render_bidi_pill_badge(
-                                        ui,
-                                        &["0", s.zero_disk_unit],
-                                        true,
-                                        ACCENT_EMERALD_SOFT,
-                                        ACCENT_EMERALD,
-                                        ACCENT_EMERALD,
-                                    );
-                                } else {
-                                    render_pill_badge(
-                                        ui,
-                                        s.zero_disk_label,
-                                        ACCENT_EMERALD_SOFT,
-                                        ACCENT_EMERALD,
-                                        ACCENT_EMERALD,
-                                    );
-                                }
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                                    // 1-click live clipboard redact-and-paste action
-                                    if render_icon_action_pill(
-                                        ui,
-                                        ACCENT_EMERALD_SOFT,
-                                        ACCENT_EMERALD,
-                                        ACCENT_EMERALD,
-                                        s.btn_paste_redacted,
-                                        Some("Ctrl+Shift+R"),
-                                        |p, r| {
-                                            icons::draw_aegis_shield(
-                                                p,
-                                                r,
-                                                ACCENT_EMERALD,
-                                                TEXT_PRIMARY,
-                                            )
-                                        },
-                                    ) {
-                                        trigger_live_redact_paste = true;
-                                    }
-
-                                    if ar {
-                                        ui.label(
-                                            RichText::new(s.auto_clear_prefix)
-                                                .size(11.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        render_pill_badge(
-                                            ui,
-                                            &format!("{secs}s"),
-                                            ACCENT_AMBER_SOFT,
-                                            ACCENT_AMBER,
-                                            ACCENT_AMBER,
-                                        );
-                                    } else {
-                                        render_pill_badge(
-                                            ui,
-                                            &format!("{secs}s"),
-                                            ACCENT_AMBER_SOFT,
-                                            ACCENT_AMBER,
-                                            ACCENT_AMBER,
-                                        );
-                                        ui.label(
-                                            RichText::new(s.auto_clear_prefix)
-                                                .size(11.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                    }
-                                });
-                            });
-                        });
-                }
-
-                // Live transient toast notice
-                if let Some(toast) = &self.toast {
-                    ui.add_space(5.0);
-                    Frame::new()
-                        .fill(SURFACE_ELEVATED)
-                        .stroke(Stroke::new(1.0, toast.accent))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let r = icons::icon_slot(ui, 14.0);
-                                icons::draw_check_icon(ui.painter(), r, toast.accent);
-                                let job = bidi_layout_job(
-                                    &toast.message,
-                                    FontId::proportional(12.0),
-                                    TEXT_PRIMARY,
-                                    ui.available_width().max(220.0),
-                                    ar && contains_arabic(&toast.message),
-                                );
-                                ui.label(job);
-                            });
-                        });
-                }
+                // Crisp single 1px bottom hairline divider across the header panel
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left() - 16.0, rect.bottom() + 10.0),
+                        egui::pos2(rect.right() + 16.0, rect.bottom() + 10.0),
+                    ],
+                    Stroke::new(1.0, p.hairline),
+                );
             });
 
-        if trigger_live_redact_paste {
+        if toggle_posture {
+            self.posture_drawer_open = !self.posture_drawer_open;
+        }
+        if toggle_exclusions {
+            self.exclusions_modal_open = !self.exclusions_modal_open;
+            self.exclusion_error = None;
+        }
+        if toggle_theme {
+            self.set_dark_mode(&ctx, !dark);
+        }
+        if toggle_lang {
+            self.set_arabic(!ar);
+        }
+        if toggle_incognito {
+            self.set_incognito_mode(!incognito);
+        }
+        if panic_clicked {
+            if panic_armed {
+                self.execute_panic_wipe();
+            } else {
+                self.panic_armed_until = Some(Instant::now() + Duration::from_secs(5));
+                let msg = if ar {
+                    "المسح الطارئ جاهز — انقر مرة أخرى خلال 5 ثوانٍ لإتلاف الخزنة والمفتاح".to_owned()
+                } else {
+                    "Panic wipe armed — click again within 5s to destroy vault & key".to_owned()
+                };
+                self.show_toast(msg, ToastTone::Danger);
+            }
+        }
+    }
+
+    /// ONE unified, compact inline notification strip rendered ONLY when a secret was blocked
+    /// or Incognito mode is paused (never two stacked warning boxes or rainbow pills).
+    fn render_inline_notification_strip(&mut self, ui: &mut Ui) {
+        let p = self.palette();
+        let ar = self.is_arabic();
+        let s = i18n::strings(ar);
+        let incognito = self.vault.is_incognito();
+
+        let mut trigger_live_redact = false;
+        let mut dismiss_alert = false;
+        let mut resume_incognito = false;
+
+        if let Some(alert) = &self.secret_alert {
+            let secs = match alert.auto_clear_at {
+                Some(exp) => exp.saturating_duration_since(Instant::now()).as_secs(),
+                None => alert.banner.remaining_secs,
+            };
+            let rule_text = sanitize_single_line_display(&alert.banner.rule_name, 26);
+            let preview_text = sanitize_single_line_display(&alert.banner.masked_preview, 18);
+            let source_text = sanitize_single_line_display(&alert.banner.source_app, 22);
+
+            let resp = Frame::new()
+                .fill(p.warn_soft)
+                .stroke(Stroke::new(1.0, p.hairline))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let r = icons::icon_slot(ui, 14.0);
+                        icons::draw_warning_icon(ui.painter(), r, p.warn);
+
+                        ui.label(
+                            RichText::new(s.secret_blocked_title)
+                                .size(12.0)
+                                .strong()
+                                .color(p.ink_primary),
+                        );
+
+                        let summary = if ar {
+                            if incognito {
+                                format!(
+                                    "{rule_text} ({preview_text}) · {source_text} · {secs}s · {}",
+                                    s.status_paused
+                                )
+                            } else {
+                                format!("{rule_text} ({preview_text}) · {source_text} · {secs}s")
+                            }
+                        } else if incognito {
+                            format!(
+                                "{rule_text} ({preview_text}) {} {source_text} · {} {secs}s · {}",
+                                s.secret_blocked_from, s.auto_clear_prefix, s.status_paused
+                            )
+                        } else {
+                            format!(
+                                "{rule_text} ({preview_text}) {} {source_text} · {} {secs}s",
+                                s.secret_blocked_from, s.auto_clear_prefix
+                            )
+                        };
+                        ui.label(RichText::new(summary).size(12.0).color(p.ink_secondary));
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+
+                            if render_icon_only_button(
+                                ui,
+                                p,
+                                p.ink_muted,
+                                s.dismiss_tooltip,
+                                |painter, r| icons::draw_close_icon(painter, r, p.ink_muted),
+                            ) {
+                                dismiss_alert = true;
+                            }
+
+                            if render_native_button(
+                                ui,
+                                p,
+                                p.panel,
+                                Stroke::new(1.0, p.safe),
+                                p.safe,
+                                s.btn_paste_redacted,
+                                Some("Ctrl+Shift+R"),
+                                |painter, r| icons::draw_aegis_shield(painter, r, p.safe, p.safe),
+                            ) {
+                                trigger_live_redact = true;
+                            }
+                        });
+                    });
+                })
+                .response;
+
+            paint_leading_accent_bar(ui.painter(), resp.rect, p.warn, ar);
+            ui.add_space(8.0);
+        } else if incognito {
+            let resp = Frame::new()
+                .fill(p.warn_soft)
+                .stroke(Stroke::new(1.0, p.hairline))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let r = icons::icon_slot(ui, 14.0);
+                        icons::draw_incognito_icon(ui.painter(), r, p.warn);
+
+                        let job = bidi_layout_job(
+                            s.posture_incognito_banner,
+                            FontId::proportional(12.0),
+                            p.ink_primary,
+                            (ui.available_width() - 100.0).max(160.0),
+                            ar,
+                        );
+                        ui.label(job);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if render_native_text_button(
+                                ui,
+                                p,
+                                p.panel,
+                                Stroke::new(1.0, p.hairline),
+                                p.ink_primary,
+                                s.btn_resume,
+                                Some("Ctrl+I"),
+                            ) {
+                                resume_incognito = true;
+                            }
+                        });
+                    });
+                })
+                .response;
+
+            paint_leading_accent_bar(ui.painter(), resp.rect, p.warn, ar);
+            ui.add_space(8.0);
+        }
+
+        // Transient action feedback toast (single quiet strip with dismiss)
+        let mut dismiss_toast = false;
+        if let Some(toast) = &self.toast {
+            let accent = toast.tone.color(p);
+            let resp = Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0, p.hairline))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(11, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let r = icons::icon_slot(ui, 13.0);
+                        icons::draw_check_icon(ui.painter(), r, accent);
+                        let job = bidi_layout_job(
+                            &toast.message,
+                            FontId::proportional(12.0),
+                            p.ink_primary,
+                            (ui.available_width() - 32.0).max(160.0),
+                            ar && contains_arabic(&toast.message),
+                        );
+                        ui.label(job);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if render_icon_only_button(
+                                ui,
+                                p,
+                                p.ink_muted,
+                                s.dismiss_tooltip,
+                                |painter, r| icons::draw_close_icon(painter, r, p.ink_muted),
+                            ) {
+                                dismiss_toast = true;
+                            }
+                        });
+                    });
+                })
+                .response;
+            paint_leading_accent_bar(ui.painter(), resp.rect, accent, ar);
+            ui.add_space(8.0);
+        }
+
+        if dismiss_toast {
+            self.toast = None;
+        }
+        if dismiss_alert {
+            self.secret_alert = None;
+        }
+        if resume_incognito {
+            self.set_incognito_mode(false);
+        }
+        if trigger_live_redact {
             self.handle_hotkey_paste_redacted();
         }
     }
 
-    fn render_bottom_shortcut_bar(&mut self, ui: &mut Ui) {
+    /// Compact, toggleable Security Posture details drawer (collapsed by default so the main
+    /// vault/HUD stays calm and content-first).
+    fn render_posture_drawer(&mut self, ui: &mut Ui) {
+        if !self.posture_drawer_open {
+            return;
+        }
+
+        let p = self.palette();
         let ar = self.is_arabic();
         let s = i18n::strings(ar);
         let rules_count = detector_catalog().len();
+        let blocked_count = self.vault.config().blocked_secrets_count;
         let excluded_len = self.exclusions.len();
-        let modal_open = self.exclusions_modal_open;
-        let mut toggle_exclusions = false;
+
+        let mut close_drawer = false;
+        let mut open_exclusions = false;
+
+        Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, p.hairline))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let r = icons::icon_slot(ui, 14.0);
+                    icons::draw_lock_icon(ui.painter(), r, p.safe);
+                    ui.label(
+                        RichText::new(s.posture_title)
+                            .size(12.5)
+                            .strong()
+                            .color(p.ink_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if render_icon_only_button(
+                            ui,
+                            p,
+                            p.ink_muted,
+                            s.dismiss_tooltip,
+                            |painter, r| icons::draw_close_icon(painter, r, p.ink_muted),
+                        ) {
+                            close_drawer = true;
+                        }
+                        if render_native_text_button(
+                            ui,
+                            p,
+                            p.elevated,
+                            Stroke::new(1.0, p.hairline),
+                            p.accent,
+                            &format!("{} ({excluded_len})", s.posture_manage_exclusions),
+                            None,
+                        ) {
+                            open_exclusions = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                let firewall_val = if ar {
+                    format!(
+                        "{rules_count} {} · {blocked_count} {}",
+                        s.footer_rules_label, s.blocked_label
+                    )
+                } else {
+                    format!("{rules_count} active rules · {blocked_count} blocked")
+                };
+
+                let val_max_w = (ui.available_width() - 140.0).max(200.0);
+                egui::Grid::new("aegis_posture_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(s.posture_encryption_key)
+                                .size(11.5)
+                                .color(p.ink_muted),
+                        );
+                        ui.label(
+                            RichText::new("DPAPI + AES-256-GCM (Header AAD)")
+                                .size(11.5)
+                                .color(p.ink_primary),
+                        );
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new(s.posture_firewall_key)
+                                .size(11.5)
+                                .color(p.ink_muted),
+                        );
+                        if ar {
+                            ui.label(bidi_layout_job(
+                                &firewall_val,
+                                FontId::proportional(11.5),
+                                p.ink_primary,
+                                val_max_w,
+                                true,
+                            ));
+                        } else {
+                            ui.label(RichText::new(firewall_val).size(11.5).color(p.ink_primary));
+                        }
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new(s.posture_storage_key)
+                                .size(11.5)
+                                .color(p.ink_muted),
+                        );
+                        if ar {
+                            ui.label(bidi_layout_job(
+                                s.posture_storage_val,
+                                FontId::proportional(11.5),
+                                p.ink_primary,
+                                val_max_w,
+                                true,
+                            ));
+                        } else {
+                            ui.label(
+                                RichText::new(s.posture_storage_val)
+                                    .size(11.5)
+                                    .color(p.ink_primary),
+                            );
+                        }
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new(s.posture_mcp_key)
+                                .size(11.5)
+                                .color(p.ink_muted),
+                        );
+                        if ar {
+                            ui.label(bidi_layout_job(
+                                s.posture_mcp_val,
+                                FontId::proportional(11.5),
+                                p.ink_primary,
+                                val_max_w,
+                                true,
+                            ));
+                        } else {
+                            ui.label(
+                                RichText::new(s.posture_mcp_val)
+                                    .size(11.5)
+                                    .color(p.ink_primary),
+                            );
+                        }
+                        ui.end_row();
+                    });
+            });
+
+        ui.add_space(8.0);
+
+        if close_drawer {
+            self.posture_drawer_open = false;
+        }
+        if open_exclusions {
+            self.posture_drawer_open = false;
+            self.exclusions_modal_open = true;
+            self.exclusion_error = None;
+        }
+    }
+
+    /// Quiet native status footer: muted keyboard hints on the left, factual security status
+    /// summary + Security details trigger on the right (no bordered keycap/pill soup).
+    fn render_bottom_shortcut_bar(&mut self, ui: &mut Ui) {
+        let p = self.palette();
+        let ar = self.is_arabic();
+        let s = i18n::strings(ar);
+        let rules_count = detector_catalog().len();
+        let mut toggle_posture = false;
 
         egui::Panel::bottom("aegis_shortcut_bar")
             .frame(
                 Frame::new()
-                    .fill(SURFACE_SLATE)
-                    .inner_margin(Margin::symmetric(14, 7))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                    .fill(p.panel)
+                    .inner_margin(Margin::symmetric(16, 6))
+                    .stroke(Stroke::NONE),
             )
             .show(ui, |ui| {
+                // Crisp single 1px top hairline across footer
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left() - 16.0, rect.top() - 6.0),
+                        egui::pos2(rect.right() + 16.0, rect.top() - 6.0),
+                    ],
+                    Stroke::new(1.0, p.hairline),
+                );
+
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    render_shortcut_hint(ui, "1..9", s.shortcut_quick);
-                    render_shortcut_hint(ui, "Enter", s.shortcut_paste);
-                    render_shortcut_hint(ui, "Shift+Enter", s.shortcut_clean);
-                    render_shortcut_hint(ui, "Ctrl+R", s.shortcut_redact);
+                    render_quiet_shortcut_hint(ui, p, "1–9", s.shortcut_quick);
+                    render_quiet_shortcut_hint(ui, p, "Enter", s.shortcut_paste);
+                    render_quiet_shortcut_hint(ui, p, "Shift+Enter", s.shortcut_clean);
+                    render_quiet_shortcut_hint(ui, p, "Ctrl+R", s.shortcut_redact);
                     if self.popup_mode {
-                        render_shortcut_hint(ui, "Tab", s.shortcut_search);
-                        render_shortcut_hint(ui, "Esc", s.shortcut_esc);
+                        render_quiet_shortcut_hint(ui, p, "Tab", s.shortcut_search);
+                        render_quiet_shortcut_hint(ui, p, "Esc", s.shortcut_esc);
                     } else {
-                        render_shortcut_hint(ui, "P", s.shortcut_pin);
-                        render_shortcut_hint(ui, "O", s.shortcut_ocr);
-                        render_shortcut_hint(ui, "Del", s.shortcut_del);
-                        render_shortcut_hint(ui, "Tab", s.shortcut_search);
+                        render_quiet_shortcut_hint(ui, p, "P", s.shortcut_pin);
+                        render_quiet_shortcut_hint(ui, p, "O", s.shortcut_ocr);
+                        render_quiet_shortcut_hint(ui, p, "Del", s.shortcut_del);
+                        render_quiet_shortcut_hint(ui, p, "Tab", s.shortcut_search);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
-                        if ar {
-                            render_bidi_pill_badge(
-                                ui,
-                                &["MCP", s.footer_mcp_label],
-                                true,
-                                ACCENT_CYAN_SOFT,
-                                ACCENT_CYAN,
-                                ACCENT_CYAN,
-                            );
-                            let rules_num = rules_count.to_string();
-                            render_bidi_pill_badge(
-                                ui,
-                                &[&rules_num, s.footer_rules_label],
-                                true,
-                                ACCENT_EMERALD_SOFT,
-                                ACCENT_EMERALD,
-                                ACCENT_EMERALD,
-                            );
+                        let details_fg = if self.posture_drawer_open {
+                            p.accent
                         } else {
-                            render_pill_badge(
-                                ui,
-                                i18n::format_mcp_pill(false),
-                                ACCENT_CYAN_SOFT,
-                                ACCENT_CYAN,
-                                ACCENT_CYAN,
-                            );
-                            render_pill_badge(
-                                ui,
-                                &i18n::format_rules_pill(rules_count, false),
-                                ACCENT_EMERALD_SOFT,
-                                ACCENT_EMERALD,
-                                ACCENT_EMERALD,
-                            );
-                        }
-
-                        // C3: Interactive Excluded Apps & Password Managers trigger pill
-                        let (ex_fill, ex_border, ex_fg) = if modal_open {
-                            (ACCENT_CYAN_SOFT, ACCENT_CYAN, TEXT_PRIMARY)
-                        } else {
-                            (SURFACE_ELEVATED, BORDER_SUBTLE, TEXT_SECONDARY)
+                            p.ink_secondary
                         };
-                        let ex_resp = if ar {
-                            let ex_num = excluded_len.to_string();
-                            render_interactive_bidi_pill(
-                                ui,
-                                &[&ex_num, s.footer_excluded_label],
-                                true,
-                                ex_fill,
-                                ex_border,
-                                ex_fg,
-                            )
-                        } else {
-                            let ex_text = i18n::format_excluded_pill(excluded_len, false);
-                            render_interactive_bidi_pill(
-                                ui,
-                                &[&ex_text],
-                                false,
-                                ex_fill,
-                                ex_border,
-                                ex_fg,
-                            )
+                        let details_resp = Frame::new()
+                            .fill(Color32::TRANSPARENT)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let ir = icons::icon_slot(ui, 12.0);
+                                    icons::draw_info_icon(ui.painter(), ir, details_fg);
+                                    ui.label(
+                                        RichText::new(s.btn_posture_details)
+                                            .size(11.0)
+                                            .color(details_fg),
+                                    );
+                                });
+                            })
+                            .response
+                            .interact(Sense::click());
+                        if details_resp.clicked() {
+                            toggle_posture = true;
                         }
-                        .on_hover_text(s.exclusions_footer_tooltip);
 
-                        if ex_resp.clicked() {
-                            toggle_exclusions = true;
+                        if ar {
+                            // Keep Arabic & ASCII tokens in isolated labels so harfrust shapes
+                            // every Arabic word cleanly without BiDi reversal.
+                            ui.label(RichText::new("·").size(11.0).color(p.ink_muted));
+                            ui.label(
+                                RichText::new(s.footer_mcp_label)
+                                    .size(11.0)
+                                    .color(p.ink_muted),
+                            );
+                            ui.label(RichText::new("MCP").size(11.0).color(p.ink_muted));
+                            ui.label(RichText::new("·").size(11.0).color(p.ink_muted));
+                            ui.label(
+                                RichText::new(s.footer_rules_label)
+                                    .size(11.0)
+                                    .color(p.ink_muted),
+                            );
+                            ui.label(
+                                RichText::new(rules_count.to_string())
+                                    .size(11.0)
+                                    .color(p.ink_muted),
+                            );
+                            ui.label(RichText::new("·").size(11.0).color(p.ink_muted));
+                            ui.label(
+                                RichText::new("DPAPI + AES-256-GCM")
+                                    .size(11.0)
+                                    .color(p.ink_muted),
+                            );
+                        } else {
+                            let footer_summary = format!(
+                                "DPAPI + AES-256-GCM · {rules_count} rules · {}",
+                                i18n::format_mcp_pill(false)
+                            );
+                            ui.label(RichText::new(footer_summary).size(11.0).color(p.ink_muted));
                         }
                     });
                 });
             });
 
-        if toggle_exclusions {
-            self.exclusions_modal_open = !self.exclusions_modal_open;
-            self.exclusion_error = None;
+        if toggle_posture {
+            self.posture_drawer_open = !self.posture_drawer_open;
         }
     }
 
@@ -2202,9 +2624,10 @@ impl ClipAegisApp {
             return;
         }
 
+        let p = self.palette();
         let ar = self.is_arabic();
         let s = i18n::strings(ar);
-        let modal_w = (ctx.content_rect().width() - 48.0).clamp(360.0, 520.0);
+        let modal_w = (ctx.content_rect().width() - 48.0).clamp(380.0, 580.0);
 
         let mut close_requested = false;
         let mut add_requested = false;
@@ -2212,279 +2635,284 @@ impl ClipAegisApp {
         let mut reset_requested = false;
 
         let modal_resp = egui::Modal::new(Id::unique("aegis_exclusions_modal"))
-            .backdrop_color(Color32::from_rgba_unmultiplied(0x04, 0x07, 0x0D, 180))
+            .backdrop_color(p.backdrop)
             .frame(
                 Frame::new()
-                    .fill(SURFACE_SLATE)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(16)),
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.hairline))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(18)),
             )
             .show(ctx, |ui| {
-                ui.set_width(modal_w);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(modal_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_min_width(modal_w);
+                        ui.set_max_width(modal_w);
 
-                // Modal header
-                ui.horizontal(|ui| {
-                    let r = icons::icon_slot(ui, 18.0);
-                    icons::draw_aegis_shield(ui.painter(), r, ACCENT_CYAN, ACCENT_EMERALD);
-                    ui.label(
-                        RichText::new(s.exclusions_title)
-                            .size(15.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    render_pill_badge(
-                        ui,
-                        &self.exclusions.len().to_string(),
-                        ACCENT_CYAN_SOFT,
-                        ACCENT_CYAN,
-                        ACCENT_CYAN,
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                Button::new(RichText::new("X").size(11.5).color(TEXT_SECONDARY))
-                                    .fill(SURFACE_ELEVATED)
-                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                    .corner_radius(CornerRadius::same(6)),
-                            )
-                            .clicked()
-                        {
-                            close_requested = true;
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-                let sub_job = bidi_layout_job(
-                    s.exclusions_subtitle,
-                    FontId::proportional(12.0),
-                    TEXT_SECONDARY,
-                    modal_w,
-                    ar,
-                );
-                ui.label(sub_job);
-
-                ui.add_space(10.0);
-
-                // Add executable filename row
-                ui.horizontal(|ui| {
-                    let input_w = (modal_w - 86.0).max(180.0);
-                    let input_resp = ui.add(
-                        TextEdit::singleline(&mut self.exclusion_input)
-                            .id(Id::unique("aegis_exclusion_input"))
-                            .hint_text(s.exclusions_input_hint)
-                            .desired_width(input_w),
-                    );
-                    if input_resp.changed() {
-                        self.exclusion_error = None;
-                    }
-                    if input_resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
-                        add_requested = true;
-                        input_resp.request_focus();
-                    }
-
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(s.exclusions_btn_add)
-                                    .size(12.0)
+                        // Modal header
+                        ui.horizontal(|ui| {
+                            let r = icons::icon_slot(ui, 16.0);
+                            icons::draw_aegis_shield(ui.painter(), r, p.accent, p.safe);
+                            ui.label(
+                                RichText::new(s.exclusions_title)
+                                    .size(15.0)
                                     .strong()
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .fill(ACCENT_CYAN_SOFT)
-                            .stroke(Stroke::new(1.0, ACCENT_CYAN))
-                            .corner_radius(CornerRadius::same(7)),
-                        )
-                        .clicked()
-                    {
-                        add_requested = true;
-                    }
-                });
+                                    .color(p.ink_primary),
+                            );
+                            ui.label(
+                                RichText::new(format!("({})", self.exclusions.len()))
+                                    .size(12.5)
+                                    .color(p.ink_muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if render_icon_only_button(
+                                    ui,
+                                    p,
+                                    p.ink_secondary,
+                                    s.dismiss_tooltip,
+                                    |painter, r| {
+                                        icons::draw_close_icon(painter, r, p.ink_secondary)
+                                    },
+                                ) {
+                                    close_requested = true;
+                                }
+                            });
+                        });
 
-                if let Some(err) = self.exclusion_error {
-                    ui.add_space(4.0);
-                    let err_text = match err {
-                        ExclusionError::Empty => s.exclusions_err_empty,
-                        ExclusionError::NotAscii => s.exclusions_err_non_ascii,
-                        ExclusionError::InvalidChars | ExclusionError::InvalidFilename => {
-                            s.exclusions_err_invalid
+                        ui.add_space(6.0);
+                        let sub_job = bidi_layout_job(
+                            s.exclusions_subtitle,
+                            FontId::proportional(12.0),
+                            p.ink_secondary,
+                            modal_w,
+                            ar,
+                        );
+                        ui.label(sub_job);
+
+                        ui.add_space(12.0);
+
+                        // Add executable filename row
+                        ui.horizontal(|ui| {
+                            let input_w = (modal_w - 64.0).max(200.0);
+                            let input_resp = ui.add(
+                                TextEdit::singleline(&mut self.exclusion_input)
+                                    .id(Id::unique("aegis_exclusion_input"))
+                                    .hint_text(s.exclusions_input_hint)
+                                    .char_limit(128)
+                                    .desired_width(input_w),
+                            );
+                            if input_resp.changed() {
+                                self.exclusion_error = None;
+                            }
+                            if input_resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                                add_requested = true;
+                                input_resp.request_focus();
+                            }
+
+                            if render_native_text_button(
+                                ui,
+                                p,
+                                p.accent,
+                                Stroke::new(1.0, p.accent),
+                                p.accent_ink,
+                                s.exclusions_btn_add,
+                                None,
+                            ) {
+                                add_requested = true;
+                            }
+                        });
+
+                        if let Some(err) = self.exclusion_error {
+                            ui.add_space(5.0);
+                            let err_text = match err {
+                                ExclusionError::Empty => s.exclusions_err_empty,
+                                ExclusionError::NotAscii => s.exclusions_err_non_ascii,
+                                ExclusionError::InvalidChars | ExclusionError::InvalidFilename => {
+                                    s.exclusions_err_invalid
+                                }
+                                ExclusionError::TooLong => s.exclusions_err_too_long,
+                                ExclusionError::Duplicate => s.exclusions_err_duplicate,
+                            };
+                            let err_job = bidi_layout_job(
+                                err_text,
+                                FontId::proportional(11.5),
+                                p.danger,
+                                modal_w,
+                                ar,
+                            );
+                            ui.label(err_job);
                         }
-                        ExclusionError::TooLong => s.exclusions_err_too_long,
-                        ExclusionError::Duplicate => s.exclusions_err_duplicate,
-                    };
-                    let err_job = bidi_layout_job(
-                        err_text,
-                        FontId::proportional(11.5),
-                        ACCENT_CRIMSON,
-                        modal_w,
-                        ar,
-                    );
-                    ui.label(err_job);
-                }
 
-                ui.add_space(10.0);
+                        ui.add_space(10.0);
 
-                // Removable chips list
-                Frame::new()
-                    .fill(BG_OBSIDIAN)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(9))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ScrollArea::vertical()
-                            .id_salt("exclusions_chips_scroll")
-                            .max_height(210.0)
+                        // Configured processes list (explicitly bounded 3-column grid so Modal never overflows)
+                        let inner_w = (modal_w - 22.0).max(240.0);
+                        Frame::new()
+                            .fill(p.recessed)
+                            .stroke(Stroke::new(1.0, p.hairline))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
-                                if self.exclusions.is_empty() {
-                                    let empty_job = bidi_layout_job(
-                                        s.exclusions_empty,
-                                        FontId::proportional(12.0),
-                                        TEXT_MUTED,
-                                        (modal_w - 24.0).max(200.0),
-                                        ar,
-                                    );
-                                    ui.label(empty_job);
-                                } else {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = egui::vec2(7.0, 7.0);
-                                        for proc_name in self.exclusions.processes() {
-                                            let builtin = is_builtin_excluded_process(proc_name);
-                                            Frame::new()
-                                                .fill(SURFACE_ELEVATED)
-                                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                                .corner_radius(CornerRadius::same(7))
-                                                .inner_margin(Margin::symmetric(8, 4))
+                                ui.set_min_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ScrollArea::vertical()
+                                    .id_salt("exclusions_chips_scroll")
+                                    .min_scrolled_height(152.0)
+                                    .max_height(220.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        if self.exclusions.is_empty() {
+                                            let empty_job = bidi_layout_job(
+                                                s.exclusions_empty,
+                                                FontId::proportional(12.0),
+                                                p.ink_muted,
+                                                inner_w,
+                                                ar,
+                                            );
+                                            ui.label(empty_job);
+                                        } else {
+                                            egui::Grid::new("exclusions_proc_grid")
+                                                .num_columns(3)
+                                                .spacing([8.0, 6.0])
                                                 .show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                                        ui.label(
-                                                            RichText::new(proc_name.as_str())
-                                                                .monospace()
-                                                                .size(12.0)
-                                                                .color(TEXT_PRIMARY),
-                                                        );
-                                                        if builtin {
-                                                            ui.label(
-                                                                RichText::new(
-                                                                    s.exclusions_builtin_badge,
-                                                                )
-                                                                .size(10.0)
-                                                                .color(ACCENT_EMERALD),
+                                                    for (idx, proc_name) in self
+                                                        .exclusions
+                                                        .processes()
+                                                        .iter()
+                                                        .enumerate()
+                                                    {
+                                                        let builtin =
+                                                            is_builtin_excluded_process(proc_name);
+                                                        let safe_proc =
+                                                            sanitize_single_line_display(
+                                                                proc_name, 22,
                                                             );
-                                                            let (lock_rect, lock_resp) = ui
-                                                                .allocate_exact_size(
-                                                                    Vec2::splat(16.0),
-                                                                    Sense::hover(),
-                                                                );
-                                                            icons::draw_lock_icon(
-                                                                ui.painter(),
-                                                                lock_rect,
-                                                                ACCENT_EMERALD,
-                                                            );
-                                                            let tip = if ar {
-                                                                "حماية مضمّنة لمدير كلمات المرور (مفعّلة دائماً ولا يمكن إزالتها)"
-                                                            } else {
-                                                                "Built-in password-manager protection (permanently enforced at runtime)"
-                                                            };
-                                                            lock_resp.on_hover_text(tip);
-                                                        } else {
-                                                            let rm = ui.add(
-                                                                Button::new(
-                                                                    RichText::new("x")
+                                                        Frame::new()
+                                                            .fill(p.panel)
+                                                            .stroke(Stroke::new(1.0, p.hairline))
+                                                            .corner_radius(CornerRadius::same(6))
+                                                            .inner_margin(Margin::symmetric(8, 4))
+                                                            .show(ui, |ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut()
+                                                                        .item_spacing
+                                                                        .x = 5.0;
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            safe_proc.as_str(),
+                                                                        )
+                                                                        .monospace()
                                                                         .size(11.0)
-                                                                        .strong()
-                                                                        .color(Color32::from_rgb(
-                                                                            0xFC, 0xA5, 0xA5,
-                                                                        )),
-                                                                )
-                                                                .fill(ACCENT_CRIMSON_SOFT)
-                                                                .stroke(Stroke::new(
-                                                                    1.0,
-                                                                    Color32::from_rgb(
-                                                                        0x6E, 0x26, 0x2F,
-                                                                    ),
-                                                                ))
-                                                                .corner_radius(CornerRadius::same(4))
-                                                                .min_size(Vec2::new(18.0, 18.0)),
-                                                            );
-                                                            if rm.clicked() {
-                                                                remove_target =
-                                                                    Some(proc_name.clone());
-                                                            }
+                                                                        .color(p.ink_primary),
+                                                                    );
+                                                                    if builtin {
+                                                                        let (lock_rect, lock_resp) =
+                                                                            ui.allocate_exact_size(
+                                                                                Vec2::splat(12.0),
+                                                                                Sense::hover(),
+                                                                            );
+                                                                        icons::draw_lock_icon(
+                                                                            ui.painter(),
+                                                                            lock_rect,
+                                                                            p.safe,
+                                                                        );
+                                                                        let tip = if ar {
+                                                                            "حماية مضمّنة لمدير كلمات المرور (مفعّلة دائماً ولا يمكن إزالتها)"
+                                                                        } else {
+                                                                            "Built-in password-manager protection (permanently enforced at runtime)"
+                                                                        };
+                                                                        lock_resp
+                                                                            .on_hover_text(tip);
+                                                                    } else if render_icon_only_button(
+                                                                        ui,
+                                                                        p,
+                                                                        p.danger,
+                                                                        s.btn_delete,
+                                                                        |painter, r| {
+                                                                            icons::draw_close_icon(
+                                                                                painter, r,
+                                                                                p.danger,
+                                                                            )
+                                                                        },
+                                                                    ) {
+                                                                        remove_target =
+                                                                            Some(proc_name.clone());
+                                                                    }
+                                                                });
+                                                            });
+                                                        if (idx + 1) % 3 == 0 {
+                                                            ui.end_row();
                                                         }
-                                                    });
+                                                    }
                                                 });
                                         }
                                     });
+                            });
+
+                        ui.add_space(10.0);
+
+                        // Quiet OS clipboard exclusion formats note (strictly wrapped inside inner_w)
+                        Frame::new()
+                            .fill(p.elevated)
+                            .stroke(Stroke::new(1.0, p.hairline))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    let r = icons::icon_slot(ui, 13.0);
+                                    icons::draw_lock_icon(ui.painter(), r, p.safe);
+                                    let note_w = (inner_w - 24.0).max(200.0);
+                                    ui.allocate_ui(Vec2::new(note_w, 0.0), |ui| {
+                                        let mut note_job = bidi_layout_job(
+                                            s.exclusions_os_note,
+                                            FontId::proportional(11.5),
+                                            p.ink_secondary,
+                                            note_w,
+                                            ar,
+                                        );
+                                        note_job.wrap.max_width = note_w;
+                                        ui.add(egui::Label::new(note_job).wrap());
+                                    });
+                                });
+                            });
+
+                        ui.add_space(14.0);
+
+                        // Modal footer actions
+                        ui.horizontal(|ui| {
+                            if render_native_text_button(
+                                ui,
+                                p,
+                                p.elevated,
+                                Stroke::new(1.0, p.hairline),
+                                p.ink_secondary,
+                                s.exclusions_btn_reset,
+                                None,
+                            ) {
+                                reset_requested = true;
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if render_native_text_button(
+                                    ui,
+                                    p,
+                                    p.accent,
+                                    Stroke::new(1.0, p.accent),
+                                    p.accent_ink,
+                                    s.exclusions_btn_done,
+                                    None,
+                                ) {
+                                    close_requested = true;
                                 }
                             });
-                    });
-
-                ui.add_space(10.0);
-
-                // Quiet OS clipboard exclusion formats note
-                Frame::new()
-                    .fill(SURFACE_ELEVATED)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
-                            let r = icons::icon_slot(ui, 14.0);
-                            icons::draw_lock_icon(ui.painter(), r, ACCENT_EMERALD);
-                            let note_job = bidi_layout_job(
-                                s.exclusions_os_note,
-                                FontId::proportional(11.5),
-                                TEXT_SECONDARY,
-                                (modal_w - 46.0).max(220.0),
-                                ar,
-                            );
-                            ui.label(note_job);
                         });
-                    });
-
-                ui.add_space(12.0);
-
-                // Modal footer actions
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(s.exclusions_btn_reset)
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
-                            )
-                            .fill(SURFACE_ELEVATED)
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(7)),
-                        )
-                        .clicked()
-                    {
-                        reset_requested = true;
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(s.exclusions_btn_done)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .fill(ACCENT_CYAN_SOFT)
-                                .stroke(Stroke::new(1.0, ACCENT_CYAN))
-                                .corner_radius(CornerRadius::same(7)),
-                            )
-                            .clicked()
-                        {
-                            close_requested = true;
-                        }
-                    });
-                });
+                    },
+                );
             });
 
         if add_requested {
@@ -2502,7 +2930,9 @@ impl ClipAegisApp {
         }
     }
 
+    /// Clean native search input + segmented underline filter tabs (zero pill soup).
     fn render_search_and_filters(&mut self, ui: &mut Ui) {
+        let p = self.palette();
         let ar = self.is_arabic();
         let s = i18n::strings(ar);
         let (all_c, pin_c, code_c, link_c, ocr_c) = self.filter_counts();
@@ -2514,56 +2944,66 @@ impl ClipAegisApp {
         }
         let search_focused = ui.ctx().memory(|m| m.has_focus(search_id));
 
-        // Search box with crisp vector magnifying glass
+        // Clean native search box with crisp focus ring
+        let search_fill = if p.dark_mode { p.recessed } else { p.panel };
+        let search_stroke = if search_focused {
+            Stroke::new(1.5, p.accent)
+        } else {
+            Stroke::new(1.0, p.hairline)
+        };
         Frame::new()
-            .fill(Color32::from_rgb(0x0B, 0x12, 0x20))
-            .stroke(Stroke::new(
-                1.0,
-                if self.search_query.is_empty() && !search_focused {
-                    BORDER_SUBTLE
-                } else {
-                    ACCENT_CYAN
-                },
-            ))
-            .corner_radius(CornerRadius::same(9))
+            .fill(search_fill)
+            .stroke(search_stroke)
+            .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let r = icons::icon_slot(ui, 16.0);
-                    icons::draw_search_icon(ui.painter(), r, ACCENT_CYAN);
+                    let r = icons::icon_slot(ui, 15.0);
+                    icons::draw_search_icon(
+                        ui.painter(),
+                        r,
+                        if search_focused {
+                            p.accent
+                        } else {
+                            p.ink_muted
+                        },
+                    );
                     let input_w = if self.search_query.is_empty() {
                         (ui.available_width() - 8.0).max(120.0)
                     } else {
-                        (ui.available_width() - 68.0).max(120.0)
+                        (ui.available_width() - 62.0).max(120.0)
                     };
                     ui.add(
                         TextEdit::singleline(&mut self.search_query)
                             .id(search_id)
                             .frame(Frame::NONE)
                             .hint_text(s.search_hint)
+                            .char_limit(MAX_SEARCH_QUERY_CHARS)
                             .desired_width(input_w),
                     );
                     if !self.search_query.is_empty()
-                        && ui
-                            .add(
-                                Button::new(
-                                    RichText::new(s.btn_clear).size(11.0).color(TEXT_SECONDARY),
-                                )
-                                .fill(SURFACE_ELEVATED)
-                                .corner_radius(CornerRadius::same(5)),
-                            )
-                            .clicked()
+                        && render_native_text_button(
+                            ui,
+                            p,
+                            p.elevated,
+                            Stroke::new(1.0, p.hairline),
+                            p.ink_secondary,
+                            s.btn_clear,
+                            None,
+                        )
                     {
+                        self.search_query.zeroize();
                         self.search_query.clear();
                     }
                 });
             });
 
-        ui.add_space(7.0);
+        ui.add_space(6.0);
 
-        // Filter pills row with live numeric badge counts
+        // Clean underline filter tabs (Fluent Pivot style — zero nested pill borders)
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
             let tabs = [
                 (ClipFilter::All, s.filter_all, all_c),
                 (ClipFilter::Pinned, s.filter_pinned, pin_c),
@@ -2573,39 +3013,49 @@ impl ClipAegisApp {
             ];
             for (kind, label, count) in tabs {
                 let active = self.filter == kind;
-                let fill = if active {
-                    ACCENT_CYAN_SOFT
-                } else {
-                    SURFACE_SLATE
-                };
-                let stroke = if active { ACCENT_CYAN } else { BORDER_SUBTLE };
-                let text_col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                let text_col = if active { p.accent } else { p.ink_secondary };
+                let count_col = if active { p.accent } else { p.ink_muted };
 
                 let resp = Frame::new()
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0, stroke))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::symmetric(9, 4))
+                    .fill(Color32::TRANSPARENT)
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(9, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(RichText::new(label).size(12.0).color(text_col));
-                            render_pill_badge(
-                                ui,
-                                &count.to_string(),
-                                if active {
-                                    Color32::from_rgb(0x08, 0x52, 0x6A)
-                                } else {
-                                    SURFACE_ELEVATED
-                                },
-                                stroke,
-                                if active { TEXT_PRIMARY } else { TEXT_MUTED },
-                            );
+                            let mut lbl = RichText::new(label).size(12.5).color(text_col);
+                            if active {
+                                lbl = lbl.strong();
+                            }
+                            ui.label(lbl);
+                            ui.label(RichText::new(count.to_string()).size(11.0).color(count_col));
                         });
                     })
                     .response
                     .interact(Sense::click());
 
+                if resp.hovered() && !active {
+                    ui.painter().rect_filled(
+                        resp.rect,
+                        CornerRadius::same(5),
+                        Color32::from_rgba_unmultiplied(
+                            p.ink_primary.r(),
+                            p.ink_primary.g(),
+                            p.ink_primary.b(),
+                            12,
+                        ),
+                    );
+                }
+                if active {
+                    let y = resp.rect.bottom() - 1.0;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(resp.rect.left() + 6.0, y),
+                            egui::pos2(resp.rect.right() - 6.0, y),
+                        ],
+                        Stroke::new(2.0, p.accent),
+                    );
+                }
                 if resp.clicked() {
                     self.filter = kind;
                 }
@@ -2613,13 +3063,14 @@ impl ClipAegisApp {
         });
     }
 
-    /// C4: Compact Pinned Clips quick-access strip right above the clip feed.
+    /// Quiet, compact Pinned Clips quick-access row right above the clip list.
     fn render_pinned_strip(&mut self, ui: &mut Ui) {
         let total_pinned = self.vault.entries().iter().filter(|e| e.pinned).count();
         if total_pinned == 0 {
             return;
         }
 
+        let p = self.palette();
         let pinned_indices: Vec<usize> = self
             .vault
             .entries()
@@ -2635,121 +3086,108 @@ impl ClipAegisApp {
         let mut pending_select: Option<String> = None;
         let mut open_pinned_filter = false;
 
-        Frame::new()
-            .fill(SURFACE_SLATE)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(9, 5))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
 
-                    let pr = icons::icon_slot(ui, 13.0);
-                    icons::draw_pin_icon(ui.painter(), pr, ACCENT_CYAN, true);
-                    ui.label(
-                        RichText::new(s.pinned_strip_title)
-                            .size(11.5)
-                            .strong()
-                            .color(TEXT_SECONDARY),
-                    );
+            let pr = icons::icon_slot(ui, 12.0);
+            icons::draw_pin_icon(ui.painter(), pr, p.ink_muted, true);
+            ui.label(
+                RichText::new(s.pinned_strip_title)
+                    .size(11.5)
+                    .color(p.ink_muted),
+            );
 
-                    for (slot, &entry_idx) in pinned_indices.iter().enumerate() {
-                        let Some(entry) = self.vault.entries().get(entry_idx) else {
-                            continue;
-                        };
-                        let is_selected = self.selected_id.as_deref() == Some(entry.id.as_str());
-                        let chip_fill = if is_selected {
-                            SURFACE_SELECTED
-                        } else {
-                            SURFACE_ELEVATED
-                        };
-                        let chip_border = if is_selected {
-                            ACCENT_CYAN
-                        } else {
-                            BORDER_SUBTLE
-                        };
-                        let chip_label = pinned_chip_label(entry, 24);
-                        let key_hint = format!("Ctrl+{}", slot + 1);
-                        let hover_preview = truncate_preview(&entry.text, 96);
-                        let entry_id = entry.id.clone();
+            for (slot, &entry_idx) in pinned_indices.iter().enumerate() {
+                let Some(entry) = self.vault.entries().get(entry_idx) else {
+                    continue;
+                };
+                let is_selected = self.selected_id.as_deref() == Some(entry.id.as_str());
+                let chip_fill = if is_selected {
+                    p.selected_tint
+                } else {
+                    p.panel
+                };
+                let chip_border = if is_selected { p.accent } else { p.hairline };
+                let chip_label = pinned_chip_label(entry, 24);
+                let key_hint = format!("Ctrl+{}", slot + 1);
+                let hover_preview = safe_feed_preview(&entry.text, 96);
+                let entry_id = entry.id.clone();
 
-                        let chip_resp = Frame::new()
-                            .fill(chip_fill)
-                            .stroke(Stroke::new(1.0, chip_border))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(7, 3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    ui.label(
-                                        RichText::new(key_hint.as_str())
-                                            .size(10.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                    if contains_arabic(&chip_label) {
-                                        let job = bidi_layout_job(
-                                            &chip_label,
-                                            FontId::proportional(11.5),
-                                            TEXT_PRIMARY,
-                                            170.0,
-                                            ar,
-                                        );
-                                        ui.label(job);
-                                    } else {
-                                        ui.label(
-                                            RichText::new(chip_label.as_str())
-                                                .size(11.5)
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                    }
-                                });
-                            })
-                            .response
-                            .interact(Sense::click())
-                            .on_hover_text(format!(
-                                "{} ({key_hint})\n{hover_preview}",
-                                s.pinned_chip_tooltip
-                            ));
-
-                        if chip_resp.hovered() {
-                            ui.painter().rect_stroke(
-                                chip_resp.rect,
-                                CornerRadius::same(6),
-                                Stroke::new(1.1, ACCENT_CYAN),
-                                StrokeKind::Inside,
+                let chip_resp = Frame::new()
+                    .fill(chip_fill)
+                    .stroke(Stroke::new(1.0, chip_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(
+                                RichText::new(key_hint.as_str())
+                                    .size(10.5)
+                                    .color(p.ink_muted),
                             );
-                        }
-
-                        if chip_resp.clicked() {
-                            pending_select = Some(entry_id);
-                            if self.capture.is_none() {
-                                pending_paste_idx = Some(entry_idx);
+                            if contains_arabic(&chip_label) {
+                                let job = bidi_layout_job(
+                                    &chip_label,
+                                    FontId::proportional(11.5),
+                                    p.ink_primary,
+                                    180.0,
+                                    ar,
+                                );
+                                ui.label(job);
+                            } else {
+                                ui.label(
+                                    RichText::new(chip_label.as_str())
+                                        .size(11.5)
+                                        .color(p.ink_primary),
+                                );
                             }
-                        } else if chip_resp.secondary_clicked() {
-                            pending_select = Some(entry_id);
-                            if self.filter != ClipFilter::All && self.filter != ClipFilter::Pinned {
-                                self.filter = ClipFilter::All;
-                            }
-                        }
-                    }
+                        });
+                    })
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_text(format!(
+                        "{} ({key_hint})\n{hover_preview}",
+                        s.pinned_chip_tooltip
+                    ));
 
-                    if total_pinned > PINNED_STRIP_MAX {
-                        let extra = format!("+{}", total_pinned - PINNED_STRIP_MAX);
-                        let more_resp = render_interactive_bidi_pill(
-                            ui,
-                            &[&extra],
-                            false,
-                            SURFACE_ELEVATED,
-                            BORDER_SUBTLE,
-                            ACCENT_CYAN,
-                        );
-                        if more_resp.clicked() {
-                            open_pinned_filter = true;
-                        }
+                if chip_resp.hovered() && !is_selected {
+                    ui.painter().rect_stroke(
+                        chip_resp.rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, p.border_strong),
+                        StrokeKind::Inside,
+                    );
+                }
+
+                if chip_resp.clicked() {
+                    pending_select = Some(entry_id);
+                    if self.capture.is_none() {
+                        pending_paste_idx = Some(entry_idx);
                     }
-                });
-            });
+                } else if chip_resp.secondary_clicked() {
+                    pending_select = Some(entry_id);
+                    if self.filter != ClipFilter::All && self.filter != ClipFilter::Pinned {
+                        self.filter = ClipFilter::All;
+                    }
+                }
+            }
+
+            if total_pinned > PINNED_STRIP_MAX {
+                let extra = format!("+{}", total_pinned - PINNED_STRIP_MAX);
+                if render_native_text_button(
+                    ui,
+                    p,
+                    p.panel,
+                    Stroke::new(1.0, p.hairline),
+                    p.accent,
+                    &extra,
+                    None,
+                ) {
+                    open_pinned_filter = true;
+                }
+            }
+        });
 
         if open_pinned_filter {
             self.filter = ClipFilter::Pinned;
@@ -2764,19 +3202,23 @@ impl ClipAegisApp {
         }
     }
 
+    /// Flat list surface with hairline separators, muted metadata, crisp 2px leading accent bar
+    /// on the selected row, and clear inline actions (Paste, Paste Redacted, Pin, Delete).
     fn render_clip_feed(&mut self, ui: &mut Ui, filtered_indices: &[usize]) {
+        let p = self.palette();
         let ar = self.is_arabic();
         let s = i18n::strings(ar);
         let ctx = ui.ctx().clone();
 
         if filtered_indices.is_empty() {
-            ui.add_space(28.0);
+            ui.add_space(20.0);
             Frame::new()
-                .fill(SURFACE_SLATE)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(18))
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0, p.hairline))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(20))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     let msg = if self.vault.entries().is_empty() {
                         s.empty_vault
                     } else {
@@ -2785,7 +3227,7 @@ impl ClipAegisApp {
                     let job = bidi_layout_job(
                         msg,
                         FontId::proportional(13.0),
-                        TEXT_SECONDARY,
+                        p.ink_secondary,
                         ui.available_width().max(200.0),
                         ar,
                     );
@@ -2797,238 +3239,362 @@ impl ClipAegisApp {
         let mut pending_action: Option<(usize, ClipAction)> = None;
         let should_scroll = std::mem::take(&mut self.scroll_to_selected);
 
-        ScrollArea::vertical()
-            .id_salt("clip_feed_scroll")
-            .auto_shrink([false, false])
+        Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, p.hairline))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(0))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 7.0;
-                for (display_idx, &entry_idx) in filtered_indices.iter().enumerate() {
-                    let Some(entry_ref) = self.vault.entries().get(entry_idx) else {
-                        continue;
-                    };
-                    let is_selected = self.selected_id.as_deref() == Some(entry_ref.id.as_str());
-                    let entry_id = entry_ref.id.clone();
-                    let entry_kind = entry_ref.kind;
-                    let entry_pinned = entry_ref.pinned;
-                    let entry_image_dims = entry_ref.image_dims;
-                    let entry_char_count = entry_ref.char_count;
-                    let entry_updated_at_ms = entry_ref.updated_at_ms;
-                    let card_fill = if is_selected {
-                        SURFACE_SELECTED
-                    } else {
-                        SURFACE_SLATE
-                    };
-                    let card_stroke = if is_selected {
-                        Stroke::new(1.4, BORDER_ACTIVE)
-                    } else {
-                        Stroke::new(1.0, BORDER_SUBTLE)
-                    };
+                ui.set_width(ui.available_width());
+                ScrollArea::vertical()
+                    .id_salt("clip_feed_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
-                    // Pre-compute O(1)-cached scrubbability before entering the card closure.
-                    let is_scrubbable = self.entry_is_scrubbable_at(entry_idx);
+                        for (display_idx, &entry_idx) in filtered_indices.iter().enumerate() {
+                            let Some(entry_ref) = self.vault.entries().get(entry_idx) else {
+                                continue;
+                            };
+                            let is_selected =
+                                self.selected_id.as_deref() == Some(entry_ref.id.as_str());
+                            let entry_id = entry_ref.id.clone();
+                            let entry_kind = entry_ref.kind;
+                            let entry_pinned = entry_ref.pinned;
+                            let entry_image_dims = entry_ref.image_dims;
+                            let entry_char_count = entry_ref.char_count;
+                            let entry_updated_at_ms = entry_ref.updated_at_ms;
 
-                    // Only decode image thumbnails when the card's vertical position is near/inside
-                    // the visible ScrollArea viewport so 500 off-screen screenshots never thrash VRAM.
-                    let approx_row_rect = egui::Rect::from_min_size(
-                        ui.cursor().min,
-                        Vec2::new(ui.available_width().max(120.0), 96.0),
-                    );
-                    let card_visible = ui.is_rect_visible(approx_row_rect);
-                    let thumb_tex = if entry_kind == ClipKind::ImageOcr && card_visible {
-                        self.get_or_decode_texture_at(&ctx, entry_idx)
-                    } else {
-                        None
-                    };
+                            // Pre-compute O(1)-cached scrubbability before entering the row closure.
+                            let is_scrubbable = self.entry_is_scrubbable_at(entry_idx);
 
-                    let Some(entry) = self.vault.entries().get(entry_idx) else {
-                        continue;
-                    };
+                            // Visibility-gated LRU thumbnail decode for ImageOcr rows.
+                            let approx_row_rect = Rect::from_min_size(
+                                ui.cursor().min,
+                                Vec2::new(ui.available_width().max(120.0), 86.0),
+                            );
+                            let row_visible = ui.is_rect_visible(approx_row_rect);
+                            let thumb_tex = if entry_kind == ClipKind::ImageOcr && row_visible {
+                                self.get_or_decode_texture_at(&ctx, entry_idx)
+                            } else {
+                                None
+                            };
 
-                    let card_resp = Frame::new()
-                        .fill(card_fill)
-                        .stroke(card_stroke)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(11, 9))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            let Some(entry) = self.vault.entries().get(entry_idx) else {
+                                continue;
+                            };
+                            let safe_source = sanitize_single_line_display(&entry.source_app, 32);
 
-                            // Card header row: [1..9] keycap, kind badge, pin vector, source app, timestamp
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if display_idx < 9 {
-                                    render_keycap_badge(
-                                        ui,
-                                        &format!("{}", display_idx + 1),
-                                        is_selected,
-                                    );
-                                }
-                                render_kind_badge(ui, entry_kind);
-                                if entry_pinned {
-                                    let pr = icons::icon_slot(ui, 13.0);
-                                    icons::draw_pin_icon(ui.painter(), pr, ACCENT_CYAN, true);
-                                }
-                                render_pill_badge(
-                                    ui,
-                                    &entry.source_app,
-                                    SURFACE_ELEVATED,
-                                    BORDER_SUBTLE,
-                                    TEXT_SECONDARY,
+                            if display_idx > 0 {
+                                let sep_y = ui.cursor().top();
+                                let x0 = ui.max_rect().left();
+                                let x1 = ui.max_rect().right();
+                                ui.painter().line_segment(
+                                    [egui::pos2(x0, sep_y), egui::pos2(x1, sep_y)],
+                                    Stroke::new(1.0, p.hairline),
                                 );
+                            }
 
-                                if is_scrubbable {
-                                    if ar {
-                                        render_bidi_pill_badge(
-                                            ui,
-                                            &["Ctrl+R", s.card_scrub_label],
-                                            true,
-                                            ACCENT_AMBER_SOFT,
-                                            ACCENT_AMBER,
-                                            ACCENT_AMBER,
-                                        );
-                                    } else {
-                                        render_pill_badge(
-                                            ui,
-                                            "Ctrl+R Scrub",
-                                            ACCENT_AMBER_SOFT,
-                                            ACCENT_AMBER,
-                                            ACCENT_AMBER,
-                                        );
-                                    }
-                                }
+                            let row_fill = if is_selected {
+                                p.selected_tint
+                            } else {
+                                Color32::TRANSPARENT
+                            };
 
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    match entry_image_dims {
-                                        Some((w, h)) => {
-                                            ui.label(
-                                                RichText::new(format!("{w}x{h} px"))
+                            let row_resp = Frame::new()
+                                .fill(row_fill)
+                                .stroke(Stroke::NONE)
+                                .inner_margin(Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+
+                                    // Row metadata header: muted slot #, type label, source app, pin, scrubbable hint, time/size
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                                        if display_idx < 9 {
+                                            let slot_col =
+                                                if is_selected { p.accent } else { p.ink_muted };
+                                            let mut slot_txt =
+                                                RichText::new(format!("{}", display_idx + 1))
+                                                    .monospace()
                                                     .size(11.0)
-                                                    .color(TEXT_MUTED),
+                                                    .color(slot_col);
+                                            if is_selected {
+                                                slot_txt = slot_txt.strong();
+                                            }
+                                            ui.label(slot_txt);
+                                        }
+
+                                        render_quiet_kind_tag(ui, p, entry_kind);
+
+                                        ui.label(RichText::new("·").size(11.0).color(p.ink_muted));
+                                        ui.label(
+                                            RichText::new(safe_source.as_str())
+                                                .size(11.5)
+                                                .color(p.ink_secondary),
+                                        );
+
+                                        if entry_pinned {
+                                            let pr = icons::icon_slot(ui, 11.5);
+                                            icons::draw_pin_icon(ui.painter(), pr, p.accent, true);
+                                        }
+
+                                        if is_scrubbable {
+                                            ui.label(
+                                                RichText::new("·").size(11.0).color(p.ink_muted),
+                                            );
+                                            ui.label(
+                                                RichText::new(s.scrubbable_hint)
+                                                    .size(11.0)
+                                                    .color(p.warn),
                                             );
                                         }
-                                        None => {
-                                            let char_tokens =
-                                                i18n::char_count_tokens(entry_char_count, ar);
-                                            render_bidi_muted_tokens(ui, &char_tokens, ar);
+
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                match entry_image_dims {
+                                                    Some((w, h)) => {
+                                                        ui.label(
+                                                            RichText::new(format!("{w}×{h}"))
+                                                                .size(11.0)
+                                                                .color(p.ink_muted),
+                                                        );
+                                                    }
+                                                    None => {
+                                                        let char_tokens = i18n::char_count_tokens(
+                                                            entry_char_count,
+                                                            ar,
+                                                        );
+                                                        render_bidi_muted_tokens(
+                                                            ui,
+                                                            p,
+                                                            &char_tokens,
+                                                            ar,
+                                                        );
+                                                    }
+                                                }
+                                                ui.label(
+                                                    RichText::new("·")
+                                                        .size(11.0)
+                                                        .color(p.ink_muted),
+                                                );
+                                                let diff_secs = safe_elapsed_secs(
+                                                    Utc::now().timestamp_millis(),
+                                                    entry_updated_at_ms,
+                                                );
+                                                let time_tokens =
+                                                    i18n::relative_time_tokens(diff_secs, ar);
+                                                render_bidi_muted_tokens(ui, p, &time_tokens, ar);
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(4.0);
+
+                                    // Row content preview
+                                    if entry_kind == ClipKind::ImageOcr {
+                                        ui.horizontal(|ui| {
+                                            if let Some(tex) = &thumb_tex {
+                                                Frame::new()
+                                                    .fill(p.recessed)
+                                                    .stroke(Stroke::new(1.0, p.hairline))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .inner_margin(Margin::same(2))
+                                                    .show(ui, |ui| {
+                                                        ui.add(
+                                                            egui::Image::from_texture(tex)
+                                                                .max_size(Vec2::new(92.0, 52.0))
+                                                                .corner_radius(CornerRadius::same(
+                                                                    3,
+                                                                )),
+                                                        );
+                                                    });
+                                            } else if !row_visible {
+                                                ui.allocate_space(Vec2::new(96.0, 56.0));
+                                            }
+                                            ui.vertical(|ui| {
+                                                let snippet = safe_feed_preview(
+                                                    entry
+                                                        .ocr_text
+                                                        .as_deref()
+                                                        .unwrap_or(&entry.text),
+                                                    145,
+                                                );
+                                                let job = bidi_layout_job(
+                                                    &snippet,
+                                                    FontId::proportional(12.5),
+                                                    p.ink_primary,
+                                                    ui.available_width().max(140.0),
+                                                    ar && contains_arabic(&snippet),
+                                                );
+                                                ui.label(job);
+                                            });
+                                        });
+                                    } else {
+                                        let preview = safe_feed_preview(&entry.text, 165);
+                                        let font = if entry_kind == ClipKind::Code {
+                                            FontId::monospace(12.0)
+                                        } else {
+                                            FontId::proportional(13.0)
+                                        };
+                                        let color = if entry_kind == ClipKind::Link {
+                                            p.accent
+                                        } else {
+                                            p.ink_primary
+                                        };
+                                        let job = bidi_layout_job(
+                                            &preview,
+                                            font,
+                                            color,
+                                            ui.available_width().max(180.0),
+                                            ar && contains_arabic(&preview),
+                                        );
+                                        if ar && contains_arabic(&preview) {
+                                            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                                                ui.label(job);
+                                            });
+                                        } else {
+                                            ui.label(job);
                                         }
                                     }
 
-                                    let diff_secs = safe_elapsed_secs(
-                                        Utc::now().timestamp_millis(),
-                                        entry_updated_at_ms,
-                                    );
-                                    let time_tokens = i18n::relative_time_tokens(diff_secs, ar);
-                                    render_bidi_muted_tokens(ui, &time_tokens, ar);
-                                });
-                            });
+                                    // Clear inline actions on selected row (Paste, Paste Redacted, Pin, Delete)
+                                    if is_selected {
+                                        ui.add_space(7.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
 
-                            ui.add_space(5.0);
+                                            if render_native_button(
+                                                ui,
+                                                p,
+                                                p.accent,
+                                                Stroke::new(1.0, p.accent),
+                                                p.accent_ink,
+                                                s.btn_paste_short,
+                                                Some("Enter"),
+                                                |painter, r| {
+                                                    icons::draw_check_icon(painter, r, p.accent_ink)
+                                                },
+                                            ) {
+                                                pending_action =
+                                                    Some((entry_idx, ClipAction::AutoPaste));
+                                            }
 
-                            // Card content preview (with visibility-gated LRU thumbnail for ImageOcr)
-                            if entry_kind == ClipKind::ImageOcr {
-                                ui.horizontal(|ui| {
-                                    if let Some(tex) = &thumb_tex {
-                                        Frame::new()
-                                            .fill(BG_OBSIDIAN)
-                                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                            .corner_radius(CornerRadius::same(6))
-                                            .inner_margin(Margin::same(2))
-                                            .show(ui, |ui| {
-                                                ui.add(
-                                                    egui::Image::from_texture(tex)
-                                                        .max_size(Vec2::new(108.0, 62.0))
-                                                        .corner_radius(CornerRadius::same(4)),
-                                                );
-                                            });
-                                    } else if !card_visible {
-                                        ui.allocate_space(Vec2::new(112.0, 66.0));
+                                            if render_native_button(
+                                                ui,
+                                                p,
+                                                p.panel,
+                                                Stroke::new(1.0, p.hairline),
+                                                p.safe,
+                                                s.btn_paste_redacted,
+                                                Some("Ctrl+R"),
+                                                |painter, r| {
+                                                    icons::draw_aegis_shield(
+                                                        painter, r, p.safe, p.safe,
+                                                    )
+                                                },
+                                            ) {
+                                                pending_action =
+                                                    Some((entry_idx, ClipAction::PasteRedacted));
+                                            }
+
+                                            if entry_kind == ClipKind::Link
+                                                && render_native_button(
+                                                    ui,
+                                                    p,
+                                                    p.panel,
+                                                    Stroke::new(1.0, p.hairline),
+                                                    p.accent,
+                                                    s.btn_paste_clean,
+                                                    Some("Shift+Enter"),
+                                                    |painter, r| {
+                                                        icons::draw_link_icon(painter, r, p.accent)
+                                                    },
+                                                )
+                                            {
+                                                pending_action =
+                                                    Some((entry_idx, ClipAction::PasteClean));
+                                            }
+
+                                            if render_native_button(
+                                                ui,
+                                                p,
+                                                p.panel,
+                                                Stroke::new(1.0, p.hairline),
+                                                if entry_pinned {
+                                                    p.accent
+                                                } else {
+                                                    p.ink_secondary
+                                                },
+                                                if entry_pinned { s.btn_unpin } else { s.btn_pin },
+                                                Some("P"),
+                                                |painter, r| {
+                                                    icons::draw_pin_icon(
+                                                        painter,
+                                                        r,
+                                                        if entry_pinned {
+                                                            p.accent
+                                                        } else {
+                                                            p.ink_secondary
+                                                        },
+                                                        entry_pinned,
+                                                    )
+                                                },
+                                            ) {
+                                                pending_action =
+                                                    Some((entry_idx, ClipAction::TogglePin));
+                                            }
+
+                                            if render_native_button(
+                                                ui,
+                                                p,
+                                                Color32::TRANSPARENT,
+                                                Stroke::new(1.0, p.hairline),
+                                                p.danger,
+                                                s.btn_delete,
+                                                Some("Del"),
+                                                |painter, r| {
+                                                    icons::draw_trash_icon(painter, r, p.danger)
+                                                },
+                                            ) {
+                                                pending_action =
+                                                    Some((entry_idx, ClipAction::Delete));
+                                            }
+                                        });
                                     }
-                                    ui.vertical(|ui| {
-                                        let snippet = truncate_preview(
-                                            entry.ocr_text.as_deref().unwrap_or(&entry.text),
-                                            150,
-                                        );
-                                        let job = bidi_layout_job(
-                                            &snippet,
-                                            FontId::proportional(12.5),
-                                            TEXT_PRIMARY,
-                                            ui.available_width().max(140.0),
-                                            ar && contains_arabic(&snippet),
-                                        );
-                                        ui.label(job);
-                                    });
-                                });
-                            } else {
-                                let preview = truncate_preview(&entry.text, 170);
-                                let font = if entry_kind == ClipKind::Code {
-                                    FontId::monospace(12.0)
-                                } else {
-                                    FontId::proportional(13.0)
-                                };
-                                let color = if entry_kind == ClipKind::Link {
-                                    ACCENT_CYAN
-                                } else {
-                                    TEXT_PRIMARY
-                                };
-                                let job = bidi_layout_job(
-                                    &preview,
-                                    font,
-                                    color,
-                                    ui.available_width().max(180.0),
-                                    ar && contains_arabic(&preview),
+                                })
+                                .response
+                                .interact(Sense::click());
+
+                            if is_selected {
+                                paint_leading_accent_bar(ui.painter(), row_resp.rect, p.accent, ar);
+                            } else if row_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    row_resp.rect,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(
+                                        p.ink_primary.r(),
+                                        p.ink_primary.g(),
+                                        p.ink_primary.b(),
+                                        8,
+                                    ),
                                 );
-                                ui.label(job);
                             }
 
-                            // Compact quick-action strip in HUD popup mode
-                            if self.popup_mode && is_selected {
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(s.btn_paste)
-                                                    .size(11.5)
-                                                    .color(TEXT_PRIMARY),
-                                            )
-                                            .fill(ACCENT_CYAN_SOFT)
-                                            .stroke(Stroke::new(1.0, ACCENT_CYAN)),
-                                        )
-                                        .clicked()
-                                    {
-                                        pending_action = Some((entry_idx, ClipAction::AutoPaste));
-                                    }
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(s.btn_paste_redacted)
-                                                    .size(11.5)
-                                                    .color(ACCENT_EMERALD),
-                                            )
-                                            .fill(ACCENT_EMERALD_SOFT)
-                                            .stroke(Stroke::new(1.0, ACCENT_EMERALD)),
-                                        )
-                                        .clicked()
-                                    {
-                                        pending_action =
-                                            Some((entry_idx, ClipAction::PasteRedacted));
-                                    }
-                                });
+                            if should_scroll && is_selected {
+                                row_resp.scroll_to_me(Some(Align::Center));
                             }
-                        })
-                        .response
-                        .interact(Sense::click());
-
-                    if should_scroll && is_selected {
-                        card_resp.scroll_to_me(Some(Align::Center));
-                    }
-                    if card_resp.clicked() {
-                        self.selected_id = Some(entry_id);
-                    }
-                    if card_resp.double_clicked() {
-                        pending_action = Some((entry_idx, ClipAction::AutoPaste));
-                    }
-                }
+                            if row_resp.clicked() {
+                                self.selected_id = Some(entry_id);
+                            }
+                            if row_resp.double_clicked() {
+                                pending_action = Some((entry_idx, ClipAction::AutoPaste));
+                            }
+                        }
+                    });
             });
 
         if let Some((entry_idx, action)) = pending_action {
@@ -3039,6 +3605,7 @@ impl ClipAegisApp {
     }
 
     fn render_inspector_panel(&mut self, ui: &mut Ui, selected_idx: Option<usize>) {
+        let p = self.palette();
         let ar = self.is_arabic();
         let s = i18n::strings(ar);
         let ctx = ui.ctx().clone();
@@ -3061,153 +3628,177 @@ impl ClipAegisApp {
         let mut pending_action: Option<(usize, ClipAction)> = None;
 
         egui::Panel::right("aegis_inspector_panel")
-            .default_size(600.0)
-            .min_size(430.0)
+            .default_size(580.0)
+            .min_size(400.0)
             .resizable(true)
             .frame(
                 Frame::new()
-                    .fill(SURFACE_SLATE)
-                    .inner_margin(Margin::symmetric(14, 12))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                    .fill(p.panel)
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .stroke(Stroke::NONE),
             )
             .show(ui, |ui| {
+                // Crisp 1px vertical hairline on leading edge of inspector panel
+                let panel_rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(panel_rect.left() - 16.0, panel_rect.top() - 14.0),
+                        egui::pos2(panel_rect.left() - 16.0, panel_rect.bottom() + 14.0),
+                    ],
+                    Stroke::new(1.0, p.hairline),
+                );
+
                 let Some(entry_idx) = selected_idx else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(60.0);
-                        ui.label(RichText::new(s.empty_vault).color(TEXT_SECONDARY));
+                        ui.label(RichText::new(s.empty_vault).color(p.ink_secondary));
                     });
                     return;
                 };
                 let Some(entry) = self.vault.entries().get(entry_idx) else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(60.0);
-                        ui.label(RichText::new(s.empty_vault).color(TEXT_SECONDARY));
+                        ui.label(RichText::new(s.empty_vault).color(p.ink_secondary));
                     });
                     return;
                 };
 
-                // Inspector title + metadata badges
+                let safe_source = sanitize_single_line_display(&entry.source_app, 36);
+                let short_hash = entry
+                    .sha256_hex
+                    .char_indices()
+                    .nth(10)
+                    .map_or(entry.sha256_hex.as_str(), |(i, _)| &entry.sha256_hex[..i]);
+
+                // Calm inspector header + muted metadata line
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
                     ui.label(
                         RichText::new(s.inspector_title)
-                            .size(15.5)
+                            .size(14.5)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(p.ink_primary),
                     );
-                    render_kind_badge(ui, entry.kind);
-                    render_pill_badge(
-                        ui,
-                        &entry.source_app,
-                        SURFACE_ELEVATED,
-                        BORDER_SUBTLE,
-                        TEXT_SECONDARY,
+                    render_quiet_kind_tag(ui, p, entry.kind);
+                    ui.label(RichText::new("·").size(11.5).color(p.ink_muted));
+                    ui.label(
+                        RichText::new(safe_source.as_str())
+                            .size(11.5)
+                            .color(p.ink_secondary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let short_hash = entry
-                            .sha256_hex
-                            .char_indices()
-                            .nth(10)
-                            .map_or(entry.sha256_hex.as_str(), |(i, _)| &entry.sha256_hex[..i]);
-                        render_pill_badge(
-                            ui,
-                            &format!("SHA256:{short_hash}"),
-                            SURFACE_ELEVATED,
-                            BORDER_SUBTLE,
-                            TEXT_MUTED,
+                        ui.label(
+                            RichText::new(format!("SHA256:{short_hash}"))
+                                .monospace()
+                                .size(10.5)
+                                .color(p.ink_muted),
                         );
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
-                // Action buttons row
+                // Clean action bar: 1 primary CTA (Paste), subtle hairline secondary actions
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
 
-                    if render_icon_action_pill(
+                    if render_native_button(
                         ui,
-                        ACCENT_CYAN_SOFT,
-                        ACCENT_CYAN,
-                        TEXT_PRIMARY,
+                        p,
+                        p.accent,
+                        Stroke::new(1.0, p.accent),
+                        p.accent_ink,
                         s.btn_paste,
                         Some("Enter"),
-                        |p, r| icons::draw_check_icon(p, r, ACCENT_CYAN),
+                        |painter, r| icons::draw_check_icon(painter, r, p.accent_ink),
                     ) {
                         pending_action = Some((entry_idx, ClipAction::AutoPaste));
                     }
 
-                    if render_icon_action_pill(
+                    if render_native_button(
                         ui,
-                        SURFACE_ELEVATED,
-                        BORDER_SUBTLE,
-                        ACCENT_CYAN,
+                        p,
+                        p.panel,
+                        Stroke::new(1.0, p.hairline),
+                        p.ink_primary,
                         s.btn_paste_clean,
                         Some("Shift+Enter"),
-                        |p, r| icons::draw_link_icon(p, r, ACCENT_CYAN),
+                        |painter, r| icons::draw_link_icon(painter, r, p.accent),
                     ) {
                         pending_action = Some((entry_idx, ClipAction::PasteClean));
                     }
 
-                    if render_icon_action_pill(
+                    if render_native_button(
                         ui,
-                        ACCENT_EMERALD_SOFT,
-                        ACCENT_EMERALD,
-                        ACCENT_EMERALD,
+                        p,
+                        p.panel,
+                        Stroke::new(1.0, p.hairline),
+                        p.safe,
                         s.btn_paste_redacted,
                         Some("Ctrl+R"),
-                        |p, r| icons::draw_aegis_shield(p, r, ACCENT_EMERALD, TEXT_PRIMARY),
+                        |painter, r| icons::draw_aegis_shield(painter, r, p.safe, p.safe),
                     ) {
                         pending_action = Some((entry_idx, ClipAction::PasteRedacted));
                     }
 
-                    if render_icon_action_pill(
+                    if render_native_button(
                         ui,
-                        SURFACE_ELEVATED,
+                        p,
+                        p.panel,
+                        Stroke::new(1.0, p.hairline),
                         if entry.pinned {
-                            ACCENT_CYAN
+                            p.accent
                         } else {
-                            BORDER_SUBTLE
-                        },
-                        if entry.pinned {
-                            ACCENT_CYAN
-                        } else {
-                            TEXT_PRIMARY
+                            p.ink_secondary
                         },
                         if entry.pinned { s.btn_unpin } else { s.btn_pin },
                         Some("P"),
-                        |p, r| icons::draw_pin_icon(p, r, ACCENT_CYAN, entry.pinned),
+                        |painter, r| {
+                            icons::draw_pin_icon(
+                                painter,
+                                r,
+                                if entry.pinned {
+                                    p.accent
+                                } else {
+                                    p.ink_secondary
+                                },
+                                entry.pinned,
+                            )
+                        },
                     ) {
                         pending_action = Some((entry_idx, ClipAction::TogglePin));
                     }
 
                     if entry.kind == ClipKind::ImageOcr
-                        && render_icon_action_pill(
+                        && render_native_button(
                             ui,
-                            ACCENT_VIOLET_SOFT,
-                            ACCENT_VIOLET,
-                            Color32::from_rgb(0xC4, 0xB5, 0xFD),
+                            p,
+                            p.panel,
+                            Stroke::new(1.0, p.hairline),
+                            p.accent,
                             s.btn_copy_ocr,
                             Some("O"),
-                            |p, r| icons::draw_ocr_frame_icon(p, r, ACCENT_VIOLET),
+                            |painter, r| icons::draw_ocr_frame_icon(painter, r, p.accent),
                         )
                     {
                         pending_action = Some((entry_idx, ClipAction::CopyOcr));
                     }
 
-                    if render_icon_action_pill(
+                    if render_native_button(
                         ui,
-                        ACCENT_CRIMSON_SOFT,
-                        ACCENT_CRIMSON,
-                        Color32::from_rgb(0xFC, 0xA5, 0xA5),
+                        p,
+                        Color32::TRANSPARENT,
+                        Stroke::new(1.0, p.hairline),
+                        p.danger,
                         s.btn_delete,
                         Some("Del"),
-                        |p, r| icons::draw_trash_icon(p, r, ACCENT_CRIMSON),
+                        |painter, r| icons::draw_trash_icon(painter, r, p.danger),
                     ) {
                         pending_action = Some((entry_idx, ClipAction::Delete));
                     }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
                 ScrollArea::vertical()
                     .id_salt("inspector_scroll")
@@ -3217,72 +3808,67 @@ impl ClipAegisApp {
                         if entry.kind == ClipKind::ImageOcr {
                             if let Some(tex) = &inspector_tex {
                                 ui.horizontal(|ui| {
-                                    let r = icons::icon_slot(ui, 15.0);
-                                    icons::draw_ocr_frame_icon(ui.painter(), r, ACCENT_VIOLET);
                                     ui.label(
                                         RichText::new(s.ocr_image_preview)
-                                            .size(12.5)
+                                            .size(12.0)
                                             .strong()
-                                            .color(TEXT_PRIMARY),
+                                            .color(p.ink_secondary),
                                     );
                                     if let Some((w, h)) = entry.image_dims {
-                                        render_pill_badge(
-                                            ui,
-                                            &format!("{w}x{h} PNG"),
-                                            ACCENT_VIOLET_SOFT,
-                                            ACCENT_VIOLET,
-                                            Color32::from_rgb(0xC4, 0xB5, 0xFD),
+                                        ui.label(
+                                            RichText::new(format!("· {w}×{h} PNG"))
+                                                .size(11.0)
+                                                .color(p.ink_muted),
                                         );
                                     }
                                 });
                                 ui.add_space(5.0);
                                 Frame::new()
-                                    .fill(BG_OBSIDIAN)
-                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                    .corner_radius(CornerRadius::same(10))
+                                    .fill(p.recessed)
+                                    .stroke(Stroke::new(1.0, p.hairline))
+                                    .corner_radius(CornerRadius::same(8))
                                     .inner_margin(Margin::same(8))
                                     .show(ui, |ui| {
                                         let max_w =
-                                            (ui.available_width() - 4.0).clamp(260.0, 560.0);
+                                            (ui.available_width() - 4.0).clamp(240.0, 540.0);
                                         ui.add(
                                             egui::Image::from_texture(tex)
-                                                .max_size(Vec2::new(max_w, 290.0))
-                                                .corner_radius(CornerRadius::same(6)),
+                                                .max_size(Vec2::new(max_w, 280.0))
+                                                .corner_radius(CornerRadius::same(5)),
                                         );
                                     });
-                                ui.add_space(10.0);
+                                ui.add_space(12.0);
                             }
 
                             let ocr_body = entry.ocr_text.as_deref().unwrap_or(&entry.text);
-                            render_inspector_box(
+                            render_inspector_well(
                                 ui,
+                                p,
                                 s.ocr_extracted_label,
                                 Some("WinRT Offline OCR"),
-                                ACCENT_VIOLET,
-                                SURFACE_ELEVATED,
+                                None,
                                 ocr_body,
                                 false,
                                 ar,
                             );
-                            ui.add_space(10.0);
+                            ui.add_space(12.0);
                         } else {
-                            // Raw Encrypted Clip Box
                             let is_mono =
                                 entry.kind == ClipKind::Code || entry.kind == ClipKind::Link;
-                            render_inspector_box(
+                            render_inspector_well(
                                 ui,
+                                p,
                                 s.raw_clip_label,
                                 Some("AES-256-GCM"),
-                                BORDER_SUBTLE,
-                                Color32::from_rgb(0x0B, 0x12, 0x20),
+                                None,
                                 &entry.text,
                                 is_mono,
                                 ar,
                             );
-                            ui.add_space(10.0);
+                            ui.add_space(12.0);
                         }
 
-                        // Live Smart Paste Sanitizer Diff Pane (cached per entry hash, zero unwrap/expect)
+                        // Smart Paste Sanitizer section
                         let (cleaned, redacted, secret_hits_count) =
                             match self.inspector_cache.as_ref() {
                                 Some(cached) => (
@@ -3295,43 +3881,41 @@ impl ClipAegisApp {
                         let url_changed = cleaned != entry.text;
                         let redact_changed = redacted != entry.text;
 
-                        ui.horizontal(|ui| {
-                            let r = icons::icon_slot(ui, 16.0);
-                            icons::draw_aegis_shield(ui.painter(), r, ACCENT_EMERALD, ACCENT_CYAN);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let r = icons::icon_slot(ui, 14.0);
+                            icons::draw_aegis_shield(ui.painter(), r, p.safe, p.safe);
                             ui.label(
                                 RichText::new(s.smart_paste_title)
-                                    .size(13.5)
+                                    .size(12.5)
                                     .strong()
-                                    .color(TEXT_PRIMARY),
+                                    .color(p.ink_primary),
                             );
                             if secret_hits_count > 0 {
-                                let count_str = secret_hits_count.to_string();
-                                render_bidi_pill_badge(
-                                    ui,
-                                    &[&count_str, s.secrets_scrubbed_label],
-                                    ar,
-                                    ACCENT_AMBER_SOFT,
-                                    ACCENT_AMBER,
-                                    ACCENT_AMBER,
+                                ui.label(RichText::new("·").size(11.5).color(p.ink_muted));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{secret_hits_count} {}",
+                                        s.secrets_scrubbed_label
+                                    ))
+                                    .size(11.5)
+                                    .color(p.warn),
                                 );
                             }
                             if !entry.text.contains("[USER]") && redacted.contains("[USER]") {
-                                render_bidi_pill_badge(
-                                    ui,
-                                    &[s.path_label, "-> [USER]"],
-                                    ar,
-                                    ACCENT_CYAN_SOFT,
-                                    ACCENT_CYAN,
-                                    ACCENT_CYAN,
+                                ui.label(RichText::new("·").size(11.5).color(p.ink_muted));
+                                ui.label(
+                                    RichText::new(format!("{} -> [USER]", s.path_label))
+                                        .size(11.5)
+                                        .color(p.accent),
                                 );
                             }
                             if url_changed {
-                                render_pill_badge(
-                                    ui,
-                                    s.trackers_stripped_label,
-                                    ACCENT_EMERALD_SOFT,
-                                    ACCENT_EMERALD,
-                                    ACCENT_EMERALD,
+                                ui.label(RichText::new("·").size(11.5).color(p.ink_muted));
+                                ui.label(
+                                    RichText::new(s.trackers_stripped_label)
+                                        .size(11.5)
+                                        .color(p.safe),
                                 );
                             }
                         });
@@ -3345,45 +3929,39 @@ impl ClipAegisApp {
                             })
                             .size(11.5)
                             .color(if redact_changed || url_changed {
-                                ACCENT_EMERALD
+                                p.safe
                             } else {
-                                TEXT_MUTED
+                                p.ink_muted
                             }),
                         );
-                        ui.add_space(6.0);
 
-                        // Shift+Enter Clean URL Preview Box
-                        render_inspector_box(
-                            ui,
-                            s.clean_url_label,
-                            Some("Shift+Enter"),
-                            if url_changed {
-                                ACCENT_CYAN
-                            } else {
-                                BORDER_SUBTLE
-                            },
-                            Color32::from_rgb(0x0B, 0x16, 0x24),
-                            cleaned,
-                            true,
-                            ar,
-                        );
-                        ui.add_space(8.0);
+                        if url_changed {
+                            ui.add_space(8.0);
+                            render_inspector_well(
+                                ui,
+                                p,
+                                s.clean_url_label,
+                                Some("Shift+Enter"),
+                                Some(p.accent),
+                                cleaned,
+                                true,
+                                ar,
+                            );
+                        }
 
-                        // Ctrl+R AI-Safe Redacted Preview Box
-                        render_inspector_box(
-                            ui,
-                            s.redacted_ai_label,
-                            Some("Ctrl+R"),
-                            if redact_changed {
-                                ACCENT_EMERALD
-                            } else {
-                                BORDER_SUBTLE
-                            },
-                            Color32::from_rgb(0x0A, 0x1D, 0x1B),
-                            redacted,
-                            true,
-                            ar,
-                        );
+                        if redact_changed {
+                            ui.add_space(8.0);
+                            render_inspector_well(
+                                ui,
+                                p,
+                                s.redacted_ai_label,
+                                Some("Ctrl+R"),
+                                Some(p.safe),
+                                redacted,
+                                true,
+                                ar,
+                            );
+                        }
                     });
             });
 
@@ -3394,105 +3972,12 @@ impl ClipAegisApp {
         }
     }
 
-    fn render_popup_posture_strip(&self, ui: &mut Ui) {
-        let ar = self.is_arabic();
-        let s = i18n::strings(ar);
-        let rules_count = detector_catalog().len();
-
-        if self.vault.is_incognito() {
-            Frame::new()
-                .fill(ACCENT_AMBER_SOFT)
-                .stroke(Stroke::new(1.2, ACCENT_AMBER))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let r = icons::icon_slot(ui, 16.0);
-                        icons::draw_incognito_icon(ui.painter(), r, ACCENT_AMBER);
-                        ui.label(
-                            RichText::new(s.posture_incognito_banner)
-                                .size(12.5)
-                                .strong()
-                                .color(ACCENT_AMBER),
-                        );
-                    });
-                });
-            ui.add_space(8.0);
-        }
-
-        // Security Posture Telemetry Card
-        Frame::new()
-            .fill(SURFACE_SLATE)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let r = icons::icon_slot(ui, 16.0);
-                    icons::draw_aegis_shield(ui.painter(), r, ACCENT_CYAN, ACCENT_EMERALD);
-                    ui.label(
-                        RichText::new(s.posture_title)
-                            .size(13.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        render_pill_badge(
-                            ui,
-                            s.quick_hud_title,
-                            ACCENT_VIOLET_SOFT,
-                            ACCENT_VIOLET,
-                            Color32::from_rgb(0xC4, 0xB5, 0xFD),
-                        );
-                    });
-                });
-                ui.add_space(7.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                    render_posture_chip(
-                        ui,
-                        "DPAPI + AES-256-GCM",
-                        s.posture_encrypted_label,
-                        ACCENT_EMERALD,
-                        |p, r| icons::draw_lock_icon(p, r, ACCENT_EMERALD),
-                    );
-                    let rules_badge = if ar {
-                        rules_count.to_string()
-                    } else {
-                        format!("{rules_count}+")
-                    };
-                    render_posture_chip(
-                        ui,
-                        &rules_badge,
-                        s.posture_rules_label,
-                        ACCENT_AMBER,
-                        |p, r| icons::draw_warning_icon(p, r, ACCENT_AMBER),
-                    );
-                    render_posture_chip(ui, "MCP", s.posture_mcp_label, ACCENT_CYAN, |p, r| {
-                        icons::draw_aegis_shield(p, r, ACCENT_CYAN, ACCENT_EMERALD)
-                    });
-                    render_posture_chip(
-                        ui,
-                        "0 %APPDATA%",
-                        s.posture_appdata_label,
-                        ACCENT_VIOLET,
-                        |p, r| icons::draw_check_icon(p, r, ACCENT_VIOLET),
-                    );
-                });
-            });
-        ui.add_space(8.0);
-    }
-}
-
-impl eframe::App for ClipAegisApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        BG_OBSIDIAN.to_normalized_gamma_f32()
-    }
-
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    /// Drives one full UI frame on `ui`. Extracted so both `eframe::App::ui` and headless
+    /// integration tests execute the exact same rendering & interaction codepath.
+    pub(crate) fn render_frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
 
-        self.apply_demo_scene_if_needed();
+        self.apply_demo_scene_if_needed(&ctx);
         self.poll_background_events(&ctx);
 
         self.ensure_filtered_cache();
@@ -3524,13 +4009,13 @@ impl eframe::App for ClipAegisApp {
                 .find(|&idx| entries.get(idx).is_some_and(|e| &e.id == id))
         });
 
-        // Top Telemetry Header
+        // 1. Minimal native top bar
         self.render_top_header(ui);
 
-        // Bottom Keyboard Shortcut Bar
+        // 2. Quiet native status footer
         self.render_bottom_shortcut_bar(ui);
 
-        // Right Inspector Pane (Full Vault Mode only; hidden in compact HUD popup_mode)
+        // 3. Right Inspector Panel (Full Vault Mode only; hidden in compact HUD popup_mode)
         if !self.popup_mode {
             self.render_inspector_panel(ui, selected_idx);
         }
@@ -3539,24 +4024,27 @@ impl eframe::App for ClipAegisApp {
         self.ensure_filtered_cache();
         let filtered_indices = self.filtered_cache.clone();
 
-        // Main Workspace (Left Clip Feed in Full Mode, or Centered Streamlined HUD in Popup Mode)
+        let p = self.palette();
+
+        // 4. Main Workspace (Left Clip Feed in Full Mode, or Centered Streamlined HUD in Popup Mode)
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(BG_OBSIDIAN)
-                    .inner_margin(Margin::symmetric(14, 12)),
+                    .fill(p.canvas)
+                    .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ui, |ui| {
                 if self.popup_mode {
                     let avail = ui.available_rect_before_wrap();
                     let max_hud_w = avail.width().min(860.0);
                     let side_pad = ((avail.width() - max_hud_w) * 0.5).max(0.0);
-                    let hud_rect = egui::Rect::from_min_size(
+                    let hud_rect = Rect::from_min_size(
                         egui::pos2(avail.left() + side_pad, avail.top()),
                         egui::vec2(max_hud_w, avail.height()),
                     );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
-                        self.render_popup_posture_strip(ui);
+                        self.render_inline_notification_strip(ui);
+                        self.render_posture_drawer(ui);
                         self.render_search_and_filters(ui);
                         ui.add_space(7.0);
                         self.render_pinned_strip(ui);
@@ -3566,6 +4054,8 @@ impl eframe::App for ClipAegisApp {
                         self.render_clip_feed(ui, &filtered_indices);
                     });
                 } else {
+                    self.render_inline_notification_strip(ui);
+                    self.render_posture_drawer(ui);
                     self.render_search_and_filters(ui);
                     ui.add_space(7.0);
                     self.render_pinned_strip(ui);
@@ -3576,7 +4066,7 @@ impl eframe::App for ClipAegisApp {
                 }
             });
 
-        // C3: Excluded Apps & Password Managers modal overlay
+        // 5. Excluded Apps & Password Managers modal overlay
         self.render_exclusions_modal(&ctx);
 
         if let Some(ctrl) = self.capture.as_mut() {
@@ -3584,75 +4074,149 @@ impl eframe::App for ClipAegisApp {
         }
         self.sync_capture_slot();
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_vault(&self) -> &Vault {
+        &self.vault
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_exclusions(&self) -> &ExclusionList {
+        &self.exclusions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_filter(&mut self, filter: ClipFilter) {
+        self.filter = filter;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_search(&mut self, query: &str) {
+        self.search_query = query.to_owned();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_filtered_len(&mut self) -> usize {
+        self.ensure_filtered_cache();
+        self.filtered_cache.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_selected_id(&self) -> Option<&str> {
+        self.selected_id.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_secret_alert_banner(&self) -> Option<&SecretShieldBanner> {
+        self.secret_alert.as_ref().map(|a| &a.banner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_exclusions_modal(&mut self, open: bool) {
+        self.exclusions_modal_open = open;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_exclusions_modal_open(&self) -> bool {
+        self.exclusions_modal_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_posture_drawer(&mut self, open: bool) {
+        self.posture_drawer_open = open;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_posture_drawer_open(&self) -> bool {
+        self.posture_drawer_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_exclusion_input(&mut self, text: &str) {
+        self.exclusion_input = text.to_owned();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_exclusion_input(&self) -> &str {
+        &self.exclusion_input
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_try_add_exclusion(&mut self) {
+        self.try_add_excluded_process();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_remove_exclusion(&mut self, name: &str) {
+        self.remove_excluded_process(name);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reset_exclusions(&mut self) {
+        self.reset_excluded_defaults();
+    }
 }
 
-fn render_pill_badge(ui: &mut Ui, text: &str, fill: Color32, border: Color32, text_color: Color32) {
-    Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(text_color));
-        });
+#[cfg(windows)]
+impl eframe::App for ClipAegisApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.palette().canvas.to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.render_frame(ui);
+    }
 }
 
-/// Renders a pill badge with BiDi-isolated tokens in logical reading order so Arabic text and
-/// ASCII/digits stay properly ordered without reversing numbers or tokens.
-fn render_bidi_pill_badge(
+fn paint_leading_accent_bar(painter: &egui::Painter, rect: Rect, color: Color32, rtl: bool) {
+    let bar_w = 2.5;
+    let bar = if rtl {
+        Rect::from_min_max(
+            egui::pos2(rect.right() - bar_w, rect.top() + 3.0),
+            egui::pos2(rect.right(), rect.bottom() - 3.0),
+        )
+    } else {
+        Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + 3.0),
+            egui::pos2(rect.left() + bar_w, rect.bottom() - 3.0),
+        )
+    };
+    painter.rect_filled(bar, CornerRadius::same(1), color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_native_button(
     ui: &mut Ui,
-    tokens: &[&str],
-    rtl: bool,
+    p: ThemePalette,
     fill: Color32,
-    border: Color32,
+    stroke: Stroke,
     text_color: Color32,
-) {
-    Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if rtl {
-                    for token in tokens.iter().rev() {
-                        ui.label(RichText::new(*token).size(11.0).strong().color(text_color));
-                    }
-                } else {
-                    for token in tokens {
-                        ui.label(RichText::new(*token).size(11.0).strong().color(text_color));
-                    }
-                }
-            });
-        });
-}
-
-/// Interactive clickable pill badge with crisp hover highlight and BiDi-isolated tokens.
-fn render_interactive_bidi_pill(
-    ui: &mut Ui,
-    tokens: &[&str],
-    rtl: bool,
-    fill: Color32,
-    border: Color32,
-    text_color: Color32,
-) -> egui::Response {
+    label: &str,
+    tooltip: Option<&str>,
+    draw_icon: impl FnOnce(&egui::Painter, Rect),
+) -> bool {
+    let rtl_parent = ui.layout().prefer_right_to_left();
     let resp = Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(7, 2))
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if rtl {
-                    for token in tokens.iter().rev() {
-                        ui.label(RichText::new(*token).size(11.0).strong().color(text_color));
-                    }
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if rtl_parent {
+                    ui.label(RichText::new(label).size(12.0).color(text_color));
+                    let r = icons::icon_slot(ui, 13.0);
+                    draw_icon(ui.painter(), r);
                 } else {
-                    for token in tokens {
-                        ui.label(RichText::new(*token).size(11.0).strong().color(text_color));
-                    }
+                    let r = icons::icon_slot(ui, 13.0);
+                    draw_icon(ui.painter(), r);
+                    ui.label(RichText::new(label).size(12.0).color(text_color));
                 }
             });
         })
@@ -3662,227 +4226,210 @@ fn render_interactive_bidi_pill(
     if resp.hovered() {
         ui.painter().rect_stroke(
             resp.rect,
-            CornerRadius::same(5),
-            Stroke::new(1.1, ACCENT_CYAN),
+            CornerRadius::same(6),
+            Stroke::new(1.0, p.border_strong),
             StrokeKind::Inside,
         );
     }
 
-    resp
+    let resp = match tooltip {
+        Some(tip) => resp.on_hover_text(tip),
+        None => resp,
+    };
+    resp.clicked()
+}
+
+fn render_native_text_button(
+    ui: &mut Ui,
+    p: ThemePalette,
+    fill: Color32,
+    stroke: Stroke,
+    text_color: Color32,
+    label: &str,
+    tooltip: Option<&str>,
+) -> bool {
+    let resp = Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(12.0).color(text_color));
+        })
+        .response
+        .interact(Sense::click());
+
+    if resp.hovered() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, p.border_strong),
+            StrokeKind::Inside,
+        );
+    }
+
+    let resp = match tooltip {
+        Some(tip) => resp.on_hover_text(tip),
+        None => resp,
+    };
+    resp.clicked()
+}
+
+fn render_icon_only_button(
+    ui: &mut Ui,
+    p: ThemePalette,
+    _color: Color32,
+    tooltip: &str,
+    draw_icon: impl FnOnce(&egui::Painter, Rect),
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.hover);
+    }
+    let icon_rect = rect.shrink(4.0);
+    draw_icon(ui.painter(), icon_rect);
+    resp.on_hover_text(tooltip).clicked()
+}
+
+fn render_quiet_kind_tag(ui: &mut Ui, p: ThemePalette, kind: ClipKind) {
+    let (label, fg) = match kind {
+        ClipKind::Code => ("CODE", p.accent),
+        ClipKind::Link => ("LINK", p.safe),
+        ClipKind::ImageOcr => ("OCR", p.accent),
+        ClipKind::Text => ("TEXT", p.ink_muted),
+    };
+    ui.label(RichText::new(label).size(10.5).strong().color(fg));
+}
+
+fn render_quiet_shortcut_hint(ui: &mut Ui, p: ThemePalette, key: &str, action_label: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            RichText::new(key)
+                .monospace()
+                .size(10.5)
+                .strong()
+                .color(p.ink_secondary),
+        );
+        ui.label(RichText::new(action_label).size(11.0).color(p.ink_muted));
+    });
 }
 
 /// Renders muted card-metadata tokens in logical reading order while keeping digits LTR in RTL mode.
-fn render_bidi_muted_tokens(ui: &mut Ui, tokens: &[String], rtl: bool) {
+fn render_bidi_muted_tokens(ui: &mut Ui, p: ThemePalette, tokens: &[String], rtl: bool) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         if rtl {
             for token in tokens.iter().rev() {
-                ui.label(RichText::new(token.as_str()).size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new(token.as_str()).size(11.0).color(p.ink_muted));
             }
         } else {
             for token in tokens {
-                ui.label(RichText::new(token.as_str()).size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new(token.as_str()).size(11.0).color(p.ink_muted));
             }
         }
     });
 }
 
-fn render_keycap_badge(ui: &mut Ui, key: &str, active: bool) {
-    let fill = if active {
-        ACCENT_CYAN
-    } else {
-        SURFACE_ELEVATED
-    };
-    let border = if active { ACCENT_CYAN } else { BORDER_SUBTLE };
-    let text_color = if active { BG_OBSIDIAN } else { TEXT_SECONDARY };
-    Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(key).size(11.0).strong().color(text_color));
-        });
-}
-
-fn render_kind_badge(ui: &mut Ui, kind: ClipKind) {
-    let (label, fill, border, fg) = match kind {
-        ClipKind::Code => ("CODE", ACCENT_CYAN_SOFT, ACCENT_CYAN, ACCENT_CYAN),
-        ClipKind::Link => ("LINK", ACCENT_EMERALD_SOFT, ACCENT_EMERALD, ACCENT_EMERALD),
-        ClipKind::ImageOcr => (
-            "OCR",
-            ACCENT_VIOLET_SOFT,
-            ACCENT_VIOLET,
-            Color32::from_rgb(0xC4, 0xB5, 0xFD),
-        ),
-        ClipKind::Text => ("TEXT", SURFACE_ELEVATED, BORDER_SUBTLE, TEXT_SECONDARY),
-    };
-    Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if kind == ClipKind::Code {
-                    let r = icons::icon_slot(ui, 11.0);
-                    icons::draw_code_icon(ui.painter(), r, fg);
-                } else if kind == ClipKind::Link {
-                    let r = icons::icon_slot(ui, 11.0);
-                    icons::draw_link_icon(ui.painter(), r, fg);
-                } else if kind == ClipKind::ImageOcr {
-                    let r = icons::icon_slot(ui, 11.0);
-                    icons::draw_ocr_frame_icon(ui.painter(), r, fg);
-                }
-                ui.label(RichText::new(label).size(10.5).strong().color(fg));
-            });
-        });
-}
-
-fn render_icon_action_pill(
-    ui: &mut Ui,
-    fill: Color32,
-    border: Color32,
-    text_color: Color32,
-    label: &str,
-    shortcut: Option<&str>,
-    draw_icon: impl FnOnce(&egui::Painter, egui::Rect),
-) -> bool {
-    let rtl_parent = ui.layout().prefer_right_to_left();
-    let resp = Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                if rtl_parent {
-                    if let Some(sc) = shortcut {
-                        ui.label(RichText::new(sc).size(10.5).color(TEXT_MUTED));
-                    }
-                    ui.label(RichText::new(label).size(12.0).strong().color(text_color));
-                    let r = icons::icon_slot(ui, 14.0);
-                    draw_icon(ui.painter(), r);
-                } else {
-                    let r = icons::icon_slot(ui, 14.0);
-                    draw_icon(ui.painter(), r);
-                    ui.label(RichText::new(label).size(12.0).strong().color(text_color));
-                    if let Some(sc) = shortcut {
-                        ui.label(RichText::new(sc).size(10.5).color(TEXT_MUTED));
-                    }
-                }
-            });
-        })
-        .response
-        .interact(Sense::click());
-
-    if resp.hovered() {
-        ui.painter().rect_stroke(
-            resp.rect,
-            CornerRadius::same(7),
-            Stroke::new(1.2, ACCENT_CYAN),
-            StrokeKind::Inside,
-        );
-    }
-
-    resp.clicked()
-}
-
-fn render_shortcut_hint(ui: &mut Ui, key: &str, action_label: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        render_pill_badge(ui, key, SURFACE_ELEVATED, BORDER_SUBTLE, TEXT_PRIMARY);
-        ui.label(RichText::new(action_label).size(11.0).color(TEXT_SECONDARY));
-    });
-}
-
-fn render_posture_chip(
-    ui: &mut Ui,
-    value_ascii: &str,
-    label: &str,
-    accent: Color32,
-    draw_icon: impl FnOnce(&egui::Painter, egui::Rect),
-) {
-    Frame::new()
-        .fill(SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let r = icons::icon_slot(ui, 15.0);
-                draw_icon(ui.painter(), r);
-                ui.label(RichText::new(value_ascii).size(12.0).strong().color(accent));
-                ui.label(RichText::new(label).size(11.5).color(TEXT_SECONDARY));
-            });
-        });
-}
-
 #[allow(clippy::too_many_arguments)]
-fn render_inspector_box(
+fn render_inspector_well(
     ui: &mut Ui,
+    p: ThemePalette,
     title: &str,
-    badge: Option<&str>,
-    border: Color32,
-    fill: Color32,
+    meta: Option<&str>,
+    accent_bar: Option<Color32>,
     content: &str,
     monospace: bool,
     ar: bool,
 ) {
-    let display_cow: std::borrow::Cow<'_, str> = if let Some((byte_idx, _)) =
-        content.char_indices().nth(INSPECTOR_MAX_DISPLAY_CHARS)
-    {
+    let (mut display_text, truncated) = sanitize_for_display(content, INSPECTOR_MAX_DISPLAY_CHARS);
+    if truncated {
         let notice = if ar {
             format!(
-                    "\n\n... [تم اختصار المعاينة عند {INSPECTOR_MAX_DISPLAY_CHARS} حرف لتسريع الواجهة — يتم لصق النص الكامل عند اللصق التلقائي]"
-                )
+                "\n\n... [تم اختصار المعاينة عند {INSPECTOR_MAX_DISPLAY_CHARS} حرف لتسريع الواجهة — يتم لصق النص الكامل عند اللصق]"
+            )
         } else {
             format!(
-                    "\n\n... [preview truncated at {INSPECTOR_MAX_DISPLAY_CHARS} chars for responsive UI — full text is used on Auto-Paste]"
-                )
+                "\n\n... [preview truncated at {INSPECTOR_MAX_DISPLAY_CHARS} chars for responsive UI — full text is used on Paste]"
+            )
         };
-        std::borrow::Cow::Owned(format!("{}{notice}", &content[..byte_idx]))
-    } else {
-        std::borrow::Cow::Borrowed(content)
-    };
-    let display_text = display_cow.as_ref();
+        display_text.push_str(&notice);
+    }
 
-    Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(11, 9))
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            RichText::new(title)
+                .size(11.5)
+                .strong()
+                .color(p.ink_secondary),
+        );
+        if let Some(m) = meta {
+            ui.label(RichText::new("·").size(11.0).color(p.ink_muted));
+            ui.label(RichText::new(m).monospace().size(10.5).color(p.ink_muted));
+        }
+    });
+    ui.add_space(4.0);
+
+    let resp = Frame::new()
+        .fill(p.recessed)
+        .stroke(Stroke::new(1.0, p.hairline))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(title)
-                        .size(12.0)
-                        .strong()
-                        .color(TEXT_SECONDARY),
-                );
-                if let Some(b) = badge {
-                    render_pill_badge(ui, b, SURFACE_ELEVATED, border, TEXT_PRIMARY);
-                }
-            });
-            ui.add_space(5.0);
-            let font = if monospace && !contains_arabic(display_text) {
+            let font = if monospace && !contains_arabic(&display_text) {
                 FontId::monospace(12.0)
             } else {
                 FontId::proportional(13.0)
             };
             let job = bidi_layout_job(
-                display_text,
+                &display_text,
                 font,
-                TEXT_PRIMARY,
+                p.ink_primary,
                 (ui.available_width() - 4.0).max(200.0),
-                ar && contains_arabic(display_text),
+                ar && contains_arabic(&display_text),
             );
-            ui.label(job);
-        });
+            if ar && contains_arabic(&display_text) {
+                ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                    ui.label(job);
+                });
+            } else {
+                ui.label(job);
+            }
+        })
+        .response;
+
+    if let Some(bar_col) = accent_bar {
+        paint_leading_accent_bar(ui.painter(), resp.rect, bar_col, ar);
+    }
+}
+
+/// Safely slices a UTF-8 prefix bounded by `max_bytes` strictly on a valid UTF-8 character boundary.
+fn prefix_on_char_boundary(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Sanitizes untrusted clip text into a bounded single-line display preview (stripping BiDi
+/// overrides, C0/C1 controls, and ANSI escapes in O(max_chars)) and defense-in-depth masks
+/// any secret pattern (including secrets straddling the `max_chars` boundary) if a poisoned
+/// clip exists in the vault.
+pub(crate) fn safe_feed_preview(text: &str, max_chars: usize) -> String {
+    let window_bytes = max_chars.saturating_mul(4).saturating_add(1024);
+    let window = prefix_on_char_boundary(text, window_bytes);
+    if !scan_secrets(window).is_empty() {
+        let scrubbed = sanitize_and_redact(window);
+        return sanitize_single_line_display(&scrubbed, max_chars);
+    }
+    sanitize_single_line_display(text, max_chars)
 }
 
 /// Returns `true` only when a fresh, non-repeat `Ctrl+Alt+Backspace` key-down event is present
@@ -3940,7 +4487,7 @@ pub(crate) fn advance_panic_hotkey_arm(armed_until: &mut Option<Instant>, now: I
     }
 }
 
-/// Resolves layered `Esc` behavior: close modal -> clear search -> hide HUD / blur search -> no-op.
+/// Resolves layered `Esc` behavior: close modal/drawer -> clear search -> hide HUD / blur search -> no-op.
 pub(crate) fn resolve_escape_action(
     modal_open: bool,
     search_non_empty: bool,
@@ -4003,7 +4550,9 @@ pub(crate) fn pinned_strip_entries(entries: &[ClipEntry], limit: usize) -> Vec<&
     entries.iter().filter(|e| e.pinned).take(limit).collect()
 }
 
-/// Formats a compact single-line chip label for a pinned entry in the Pinned Clips strip.
+/// Formats a compact, BiDi-sanitized single-line chip label for a pinned entry in the Pinned
+/// Clips strip. If the first non-empty line is punctuation-only (e.g. `"{"`), compacts the
+/// leading lines so JSON/code chips stay readable instead of showing a lone brace.
 pub(crate) fn pinned_chip_label(entry: &ClipEntry, max_chars: usize) -> String {
     let source = if entry.kind == ClipKind::ImageOcr {
         entry.ocr_text.as_deref().unwrap_or(&entry.text)
@@ -4015,37 +4564,11 @@ pub(crate) fn pinned_chip_label(entry: &ClipEntry, max_chars: usize) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or(&entry.source_app);
-    let mut chars = first_line.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}...")
-    } else {
-        taken
-    }
-}
 
-fn truncate_badge(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}...")
+    let candidate = if first_line.chars().any(char::is_alphanumeric) {
+        first_line
     } else {
-        taken
-    }
-}
-
-fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let single_line: String = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("  ");
-    let mut chars = single_line.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}...")
-    } else {
-        taken
-    }
+        source
+    };
+    safe_feed_preview(candidate, max_chars)
 }
