@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Launch the Obsidian Aegis native GPU vault UI (or capture deterministic demo screenshots).
+    /// Launch the Aegis Native GPU vault UI (or capture deterministic demo screenshots).
     Gui {
         /// Open in streamlined single-column Quick-Paste HUD mode (Alt+V style).
         #[arg(long)]
@@ -813,7 +813,7 @@ mod tests {
         let local_appdata = Path::new(r"C:\Users\alex\AppData\Local");
         let roaming_appdata = Path::new(r"C:\Users\alex\AppData\Roaming");
         let winget_exe_dir = Path::new(
-            r"C:\Users\alex\AppData\Local\Microsoft\WinGet\Packages\byahmadammar.ClipAegis_1.1.0\ClipAegis-v1.1.0-Portable",
+            r"C:\Users\alex\AppData\Local\Microsoft\WinGet\Packages\byahmadammar.ClipAegis_1.2.0\ClipAegis-v1.2.0-Portable",
         );
         let winget_data_dir = winget_exe_dir.join("data");
 
@@ -847,7 +847,7 @@ mod tests {
 
         let mut cmd = Cli::command();
         assert_eq!(cmd.get_version(), Some(env!("CARGO_PKG_VERSION")));
-        assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.2.0");
 
         let help_text = cmd.render_help().to_string();
         assert!(

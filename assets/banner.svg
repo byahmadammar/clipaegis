@@ -44,7 +44,7 @@
   </g></g>
   <text x="158" y="108" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="30" font-weight="600" letter-spacing="-0.015em" fill="#F1F5F9">ClipAegis</text>
   <rect x="158" y="120" width="68" height="22" rx="4" fill="#0A2628" stroke="#2DD4BF" stroke-width="1"/>
-  <text x="192" y="135" text-anchor="middle" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#2DD4BF">v1.1.0</text>
+  <text x="192" y="135" text-anchor="middle" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#2DD4BF">v1.2.0</text>
   <text x="238" y="135" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#8698B1">by @byahmadammar</text>
 
   <!-- Main Display Headline -->
@@ -87,7 +87,7 @@
   <line x1="760" y1="296" x2="1188" y2="296" stroke="#1A263A" stroke-width="1"/>
   <text x="760" y="320" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#9FB0C7">Key Wrap   : Windows DPAPI (256-bit CSPRNG)</text>
   <text x="760" y="342" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#9FB0C7">Cipher     : AES-256-GCM · fresh 96-bit nonce</text>
-  <text x="760" y="364" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#9FB0C7">Panic Wipe : 9.52 ms · 78/78 tests passing</text>
+  <text x="760" y="364" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#9FB0C7">Panic Wipe : &lt;10 ms · Full UI buffer zeroize</text>
 
   <!-- Flow Connector -->
   <line x1="974" y1="380" x2="974" y2="404" stroke="#22324B" stroke-width="2"/>
