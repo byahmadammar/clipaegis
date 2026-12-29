@@ -159,12 +159,60 @@ jobs:
             Copy-Item -Path $src -Destination (Join-Path $portableDir $doc) -Force
           }
 
-          $thirdPartyLicenses = Join-Path $repoRoot 'THIRD_PARTY_LICENSES.txt'
-          if (Test-Path $thirdPartyLicenses) {
-            Copy-Item -Path $thirdPartyLicenses -Destination (Join-Path $portableDir 'THIRD_PARTY_LICENSES.txt') -Force
-          }
-
           [System.IO.File]::WriteAllText((Join-Path $portableDir 'data\.gitkeep'), '', [System.Text.Encoding]::ASCII)
+
+          # Generate THIRD_PARTY_LICENSES.txt and CycloneDX 1.5 SBOM via locked cargo metadata (parity with scripts/package_portable.ps1).
+          $metaRaw = cargo metadata --format-version 1 --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo metadata --format-version 1 --locked failed (exit $LASTEXITCODE)"
+          }
+          $meta = $metaRaw | ConvertFrom-Json
+          $licenseLines = @(
+            "ClipAegis v$version - Third-Party Dependency License Notice",
+            "Generated: $builtAtUtc",
+            "================================================================",
+            ""
+          )
+          $sbomComponents = @()
+          foreach ($pkg in ($meta.packages | Sort-Object name, version)) {
+            $licProp = if ($pkg.PSObject.Properties.Name -contains 'license' -and $null -ne $pkg.license) { [string]$pkg.license } else { '' }
+            $repoProp = if ($pkg.PSObject.Properties.Name -contains 'repository' -and $null -ne $pkg.repository) { [string]$pkg.repository } else { '' }
+            $licDisplay = if (-not [string]::IsNullOrWhiteSpace($licProp)) { $licProp } else { 'UNKNOWN (see crate repository)' }
+            $licenseLines += "- $($pkg.name) v$($pkg.version) | $licDisplay | $repoProp"
+            $comp = [ordered]@{
+              type = 'library'
+              name = [string]$pkg.name
+              version = [string]$pkg.version
+              purl = "pkg:cargo/$($pkg.name)@$($pkg.version)"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($licProp)) {
+              $comp['licenses'] = @([ordered]@{ expression = $licProp })
+            }
+            $sbomComponents += [PSCustomObject]$comp
+          }
+          [System.IO.File]::WriteAllText((Join-Path $portableDir 'THIRD_PARTY_LICENSES.txt'), (($licenseLines -join "`n") + "`n"), $utf8NoBom)
+
+          $sbomObj = [ordered]@{
+            bomFormat = 'CycloneDX'
+            specVersion = '1.5'
+            version = 1
+            metadata = [ordered]@{
+              timestamp = $builtAtUtc
+              component = [ordered]@{
+                type = 'application'
+                name = 'clipaegis'
+                version = $version
+              }
+            }
+            components = $sbomComponents
+          }
+          $sbomJson = ($sbomObj | ConvertTo-Json -Depth 6) + "`n"
+          $innerSbomPath = Join-Path $portableDir 'SBOM.cdx.json'
+          $outerSbomFileName = "ClipAegis-v$version-sbom.cdx.json"
+          $outerSbomPath = Join-Path $distDir $outerSbomFileName
+          [System.IO.File]::WriteAllText($innerSbomPath, $sbomJson, $utf8NoBom)
+          [System.IO.File]::WriteAllText($outerSbomPath, $sbomJson, $utf8NoBom)
+          $sbomSha256 = (Get-FileHash -Path $innerSbomPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
           $manifestObj = [ordered]@{
             product = 'ClipAegis'
@@ -178,6 +226,8 @@ jobs:
             executable = 'clipaegis.exe'
             executable_bytes = $exeBytesLen
             executable_sha256 = $exeSha256
+            sbom = 'SBOM.cdx.json'
+            sbom_sha256 = $sbomSha256
             telemetry = $false
             network_access = $false
           }
@@ -186,16 +236,29 @@ jobs:
 
           $zipFileName = "ClipAegis-v$version-win-x64-Portable.zip"
           $zipPath = Join-Path $distDir $zipFileName
-          Compress-Archive -Path $portableDir -DestinationPath $zipPath -CompressionLevel Optimal
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $portableDir,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $true
+          )
 
-          # Verify Scoop-compatible archive layout contains ClipAegis-v<VERSION>-Portable/clipaegis.exe
+          # Verify Scoop-compatible archive layout contains ClipAegis-v<VERSION>-Portable/clipaegis.exe and compliance artifacts
           $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
           try {
             $entryNames = @($zipArchive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-            $expectedExeEntry = "$portableFolderName/clipaegis.exe"
-            $expectedManifestEntry = "$portableFolderName/BUILD_MANIFEST.json"
-            $expectedGitkeepEntry = "$portableFolderName/data/.gitkeep"
-            foreach ($expectedEntry in @($expectedExeEntry, $expectedManifestEntry, $expectedGitkeepEntry)) {
+            $expectedEntries = @(
+              "$portableFolderName/clipaegis.exe",
+              "$portableFolderName/BUILD_MANIFEST.json",
+              "$portableFolderName/SBOM.cdx.json",
+              "$portableFolderName/THIRD_PARTY_LICENSES.txt",
+              "$portableFolderName/LICENSE",
+              "$portableFolderName/README.md",
+              "$portableFolderName/SECURITY.md",
+              "$portableFolderName/data/.gitkeep"
+            )
+            foreach ($expectedEntry in $expectedEntries) {
               if ($entryNames -notcontains $expectedEntry) {
                 throw "Portable ZIP layout check FAILED: missing '$expectedEntry' in $zipFileName (found: $($entryNames -join ', '))"
               }
@@ -208,9 +271,14 @@ jobs:
           $zipSizeMiB = [Math]::Round($zipBytesLen / 1MB, 2)
           $zipSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
-          $shaLine = "$zipSha256  $zipFileName`n"
-          [System.IO.File]::WriteAllText("$zipPath.sha256", $shaLine, [System.Text.Encoding]::ASCII)
-          [System.IO.File]::WriteAllText((Join-Path $distDir 'SHA256SUMS.txt'), $shaLine, [System.Text.Encoding]::ASCII)
+          $zipShaLine = "$zipSha256  $zipFileName`n"
+          [System.IO.File]::WriteAllText("$zipPath.sha256", $zipShaLine, [System.Text.Encoding]::ASCII)
+
+          $shaSumsLines = @(
+            "$sbomSha256  $outerSbomFileName",
+            "$zipSha256  $zipFileName"
+          )
+          [System.IO.File]::WriteAllText((Join-Path $distDir 'SHA256SUMS.txt'), (($shaSumsLines -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
 
           # Clean staging folder so dist/ contains only release upload artifacts.
           Remove-Item -Recurse -Force $portableDir
@@ -218,6 +286,7 @@ jobs:
           Write-Host "Binary verified : $exePath ($exeBytesLen bytes / $exeSizeMiB MiB)"
           Write-Host "Static CRT      : PASSED (0 vcruntime140.dll / vcruntime140_1.dll / msvcp140.dll)"
           Write-Host "EXE SHA-256     : $exeSha256"
+          Write-Host "SBOM SHA-256    : $sbomSha256"
           Write-Host "ZIP archive     : $zipFileName ($zipBytesLen bytes / $zipSizeMiB MiB)"
           Write-Host "ZIP SHA-256     : $zipSha256"
 
@@ -231,6 +300,7 @@ jobs:
               ('| `clipaegis.exe` Size | `{0}` bytes (`{1}` MiB) |' -f $exeBytesLen, $exeSizeMiB),
               '| Static CRT (`+crt-static`) | Passed (`0` `vcruntime140.dll` / `vcruntime140_1.dll` / `msvcp140.dll`) |',
               ('| `clipaegis.exe` SHA-256 | `{0}` |' -f $exeSha256),
+              ('| CycloneDX SBOM (`{0}`) SHA-256 | `{1}` |' -f $outerSbomFileName, $sbomSha256),
               ('| Portable ZIP | `{0}` (`{1}` bytes / `{2}` MiB) |' -f $zipFileName, $zipBytesLen, $zipSizeMiB),
               ('| Portable ZIP SHA-256 | `{0}` |' -f $zipSha256)
             ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
@@ -244,4 +314,5 @@ jobs:
           files: |
             dist/ClipAegis-v*-win-x64-Portable.zip
             dist/ClipAegis-v*-win-x64-Portable.zip.sha256
+            dist/ClipAegis-v*-sbom.cdx.json
             dist/SHA256SUMS.txt

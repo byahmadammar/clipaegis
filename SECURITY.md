@@ -6,8 +6,9 @@ ClipAegis treats the OS clipboard as a high-risk credential boundary. Every comp
 
 | Version | Security Support |
 | --- | --- |
-| `1.1.x` (`main`) | Supported |
-| `1.0.x` | Supported |
+| `1.2.x` (`main`) | Supported |
+| `1.1.x` | Supported |
+| `1.0.x` | Unsupported — upgrade to `1.2.x` |
 
 ## Cryptographic & Runtime Threat Model
 
@@ -28,12 +29,13 @@ ClipAegis treats the OS clipboard as a high-risk credential boundary. Every comp
 
 ### 3. `<10 ms` Cryptographic Panic Wipe (`Ctrl+Alt+Backspace` ×2 / `clipaegis wipe --confirm`)
 - **Two-Step Accidental-Trigger Guard**: Both the global `Ctrl+Alt+Backspace` hotkey and the in-window chord require **two presses within 2 seconds** (first press arms the wipe and displays a warning banner; second press executes it) so accidental `AltGr+Backspace` chords on international layouts cannot trigger single-shot erasure.
-- **Safe Key-First Rotation**: Generates and DPAPI-wraps a brand-new 256-bit CSPRNG master key *before* any destructive step (preventing partial-failure zero-key states and poisoning the `Vault` against writes if an I/O fault occurs mid-wipe), zeroizes the old key and every clip buffer in RAM, zero-overwrites and unlinks `master.key.dpapi`, deletes `vault.aegis` and `*.tmp` files, installs the new `master.key.dpapi` via fast atomic rename (intentionally omitting synchronous `FlushFileBuffers` / `MOVEFILE_WRITE_THROUGH` hardware barriers during wipe to stay well under `<10 ms`), and clears the Windows OS clipboard.
+- **Safe Key-First Rotation & Full UI Buffer Zeroization**: Generates and DPAPI-wraps a brand-new 256-bit CSPRNG master key *before* any destructive step (preventing partial-failure zero-key states and poisoning the `Vault` against writes if an I/O fault occurs mid-wipe), zeroizes the old key, every clip buffer, and all GUI plaintext caches/search/filter/exclusion/toast/inspector buffers and GPU preview textures (enforced on both Panic Wipe and `Drop`), zero-overwrites and unlinks `master.key.dpapi`, deletes `vault.aegis` and `*.tmp` files, installs the new `master.key.dpapi` via fast atomic rename (intentionally omitting synchronous `FlushFileBuffers` / `MOVEFILE_WRITE_THROUGH` hardware barriers during wipe to stay well under `<10 ms`), and clears the Windows OS clipboard.
 
 ### 4. 65-Rule Secret Firewall, Smart Paste & Password-Manager Immunity (`0` Disk Writes)
 - **OS Exclusion Formats (Inbound & Outbound)**: Honors `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`, and `Clipboard Viewer Ignore` *before* reading `CF_UNICODETEXT` or `CF_DIB`, and stamps those same OS history/cloud-sync exclusion formats when auto-pasting decrypted vault clips or copying OCR text back onto the OS clipboard.
 - **Password-Manager Process Shield**: Automatically ignores copies originating from Bitwarden, 1Password, KeePassXC, KeePass, ProtonPass, Dashlane, LastPass, Windows `CredentialUIBroker.exe`, Enpass, NordPass, and RoboForm, plus user-configured exclusions stored in `excluded_processes.json`.
 - **65-Rule Secret Firewall**: Evaluates 65 linear-time DFA regex + checksum validators (AI/LLM keys, Git/package PATs, AWS/GCP/Azure credentials, Stripe/Slack/SaaS tokens, PEM/OpenSSH private keys, JWTs, DB URIs & HTTP/FTP/SSH/Git basic-auth URLs with credentials, BIP-39 12/15/18/21/24-word mnemonics with 2048-word validation, Luhn-verified payment cards, and 6-digit OTPs).
+- **BiDi / C1 Smuggling & Pre-Truncation Hardening**: Centralized bounded display sanitizers (`sanitize_for_display` / `sanitize_single_line_display`) strip Trojan-Source BiDi overrides/isolates, NUL, C0/C1 controls (including 8-bit CSI `U+009B`), and ANSI CSI/OSC escapes across GUI/CLI/MCP views; stealth-smuggling detection covers C1 controls (`U+007F..=U+009F`); URI masked previews enforce strict RFC-3986 ASCII scheme validation; and pre-truncation / boundary-straddling redaction closes truncation bypasses.
 - Detected secrets perform **`0` disk writes** (blocked counters stay strictly in RAM; neither `vault.aegis` nor `config.json` is written), display non-disclosing alert previews (public vendor prefixes only; `[REDACTED]` for BIP-39 phrases, cards, and prefixless secrets), and arm a sequence-guarded (`GetClipboardSequenceNumber`) 30-second OS clipboard auto-clear timer that never clobbers newer copies.
 - **Global Paste-Redacted (`Ctrl+Shift+R`) vs In-Window (`Ctrl+R`)**: Pressing `Ctrl+Shift+R` globally reads and scrubs the **current live OS clipboard text** (even when that clip was blocked from vault persistence by the Secret Firewall or copied while Incognito Pause is active, while still honoring OS exclusion flags and password-manager exclusions) and auto-pastes it into the target window; pressing `Ctrl+R` inside the ClipAegis window pastes the selected vault entry in redacted form.
 
@@ -74,15 +76,17 @@ Before extracting or executing a downloaded portable release:
 
 1. **Verify the Archive Checksum (`.sha256` / `SHA256SUMS.txt`):**
    ```powershell
-   $expected = (Get-Content .\ClipAegis-v1.1.0-win-x64-Portable.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
-   $actual = (Get-FileHash .\ClipAegis-v1.1.0-win-x64-Portable.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+   $expected = (Get-Content .\ClipAegis-v1.2.0-win-x64-Portable.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
+   $actual = (Get-FileHash .\ClipAegis-v1.2.0-win-x64-Portable.zip -Algorithm SHA256).Hash.ToLowerInvariant()
    if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
    Write-Host "ZIP SHA-256 verified: $actual"
    ```
 2. **Verify Internal Executable & SBOM Parity (`BUILD_MANIFEST.json` & `SBOM.cdx.json`):**
    ```powershell
-   $manifest = Get-Content .\ClipAegis-v1.1.0-Portable\BUILD_MANIFEST.json -Raw | ConvertFrom-Json
-   $exeSha = (Get-FileHash .\ClipAegis-v1.1.0-Portable\clipaegis.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+   $manifest = Get-Content .\ClipAegis-v1.2.0-Portable\BUILD_MANIFEST.json -Raw | ConvertFrom-Json
+   $exeSha = (Get-FileHash .\ClipAegis-v1.2.0-Portable\clipaegis.exe -Algorithm SHA256).Hash.ToLowerInvariant()
    if ($exeSha -ne $manifest.executable_sha256) { throw "Executable SHA-256 mismatch!" }
+   $sbomSha = (Get-FileHash .\ClipAegis-v1.2.0-Portable\SBOM.cdx.json -Algorithm SHA256).Hash.ToLowerInvariant()
+   if ($sbomSha -ne $manifest.sbom_sha256) { throw "SBOM SHA-256 mismatch!" }
    ```
-3. **Inspect Dependencies:** Review `SBOM.cdx.json` (CycloneDX 1.5) and `THIRD_PARTY_LICENSES.txt` shipped inside the portable package, or compile from audited source using `cargo build --release --locked --offline`.
+3. **Inspect Dependencies:** Review `SBOM.cdx.json` (CycloneDX 1.5) and `THIRD_PARTY_LICENSES.txt` shipped inside the portable package (and the standalone `ClipAegis-v1.2.0-sbom.cdx.json` release asset), or compile from audited source using `cargo build --release --locked --offline`.
